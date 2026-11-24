@@ -45,6 +45,19 @@ const PredictiveIntelligencePage = () => {
         loadPumps();
     }, []);
 
+    // Live Railway AI Configuration & Prediction state
+    const [aiConfig, setAiConfig] = useState(null);
+    const [predictResult, setPredictResult] = useState(null);
+    const [predictLoading, setPredictLoading] = useState(false);
+
+    useEffect(() => {
+        pumpService.getAIModelConfig()
+            .then(res => {
+                if (res.data) setAiConfig(res.data);
+            })
+            .catch(() => {});
+    }, []);
+
     const activePumps = (Array.isArray(pumps) && pumps.length > 0) ? pumps : SMART_PUMPS;
 
     // Ranked at-risk pumps (Urgency sorted)
@@ -56,6 +69,29 @@ const PredictiveIntelligencePage = () => {
     const fallbackPump = SMART_PUMPS.find(p => p.id === 'P-04') || activePumps[0] || {};
     const selectedPump = activePumps.find(p => p.id === selectedPumpId) || atRiskPumps[0] || activePumps[0] || fallbackPump;
     const setSelectedPump = (p) => setSelectedPumpId(p?.id || 'P-04');
+
+    const handleRunPrediction = async () => {
+        setPredictLoading(true);
+        try {
+            const metrics = selectedPump?.metrics || {};
+            const res = await pumpService.predictPumpHealth({
+                pump_id: selectedPump?.id || 'PUMP_001',
+                sensor_00: metrics.vibrationRms ?? 1.82,
+                sensor_04: 2900.0,
+                sensor_05: metrics.motorCurrent ?? 18.2,
+                sensor_11: (metrics.motorCurrent ?? 18.2) * 0.99,
+                sensor_13: metrics.vibrationRms ? metrics.vibrationRms * 1.15 : 2.15,
+                sensor_28: metrics.flowRate ?? 185.0,
+                sensor_40: metrics.casingTemp ?? 48.6,
+                sensor_48: metrics.dischargePressure ?? 4.5
+            });
+            setPredictResult(res.data);
+        } catch (err) {
+            console.warn('Prediction call error:', err);
+        } finally {
+            setPredictLoading(false);
+        }
+    };
 
     // Timeline intervention items
     const interventions = [
@@ -368,6 +404,78 @@ const PredictiveIntelligencePage = () => {
                                 </div>
                             </div>
                         </div>
+                    </div>
+
+                    {/* Live Railway Model Inference & Diagnostics Engine Card */}
+                    <div className="bg-[#102D27] text-white border border-[#1C4B40] rounded-lg p-5 shadow-lg space-y-4">
+                        <div className="flex flex-wrap items-center justify-between pb-3 border-b border-[#1C4B40] gap-2">
+                            <div className="flex items-center gap-2">
+                                <BrainCircuit size={18} className="text-[#C7F36B]" />
+                                <div>
+                                    <h3 className="text-xs font-extrabold tracking-wider text-[#C7F36B] uppercase">
+                                        Live Causal AI Engine (Railway Production Service)
+                                    </h3>
+                                    <div className="text-[0.68rem] text-[#A0ABA4] font-mono mt-0.5">
+                                        Model: {aiConfig?.model_metadata?.model_architecture || 'ExtraTreesClassifier'} • Dual Thresholds: Warning ({aiConfig?.calibrated_thresholds?.warning_threshold ?? '0.3017'}) / Critical ({aiConfig?.calibrated_thresholds?.critical_threshold ?? '0.3691'})
+                                    </div>
+                                </div>
+                            </div>
+                            <button
+                                onClick={handleRunPrediction}
+                                disabled={predictLoading}
+                                className="px-3 py-1.5 rounded bg-[#C7F36B] text-[#173F35] font-extrabold text-xs flex items-center gap-1.5 hover:bg-[#b5e357] transition-all disabled:opacity-50"
+                            >
+                                <RefreshCw size={13} className={predictLoading ? "animate-spin" : ""} />
+                                {predictLoading ? 'Evaluating Telemetry...' : 'Test Live Inference (/predict)'}
+                            </button>
+                        </div>
+
+                        {predictResult ? (
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs font-mono">
+                                <div className="p-3 bg-[#0B231E] rounded border border-[#1C4B40]">
+                                    <div className="text-[#A0ABA4] text-[0.65rem] uppercase">AI Classification</div>
+                                    <div className={`text-base font-bold mt-1 ${
+                                        predictResult.status === 'CRITICAL' ? 'text-[#D94C45]' :
+                                        predictResult.status === 'WARNING' ? 'text-[#E7A944]' : 'text-[#C7F36B]'
+                                    }`}>
+                                        {predictResult.status}
+                                    </div>
+                                </div>
+                                <div className="p-3 bg-[#0B231E] rounded border border-[#1C4B40]">
+                                    <div className="text-[#A0ABA4] text-[0.65rem] uppercase">Health Index</div>
+                                    <div className="text-base font-bold text-white mt-1">
+                                        {predictResult.health_index_pct?.toFixed(1) ?? '--'}%
+                                    </div>
+                                </div>
+                                <div className="p-3 bg-[#0B231E] rounded border border-[#1C4B40]">
+                                    <div className="text-[#A0ABA4] text-[0.65rem] uppercase">Risk Score</div>
+                                    <div className="text-base font-bold text-[#C7F36B] mt-1">
+                                        {predictResult.risk_score?.toFixed(4) ?? '0.0000'}
+                                    </div>
+                                </div>
+                                <div className="p-3 bg-[#0B231E] rounded border border-[#1C4B40]">
+                                    <div className="text-[#A0ABA4] text-[0.65rem] uppercase">Attributed Sensor</div>
+                                    <div className="text-sm font-bold text-white mt-1">
+                                        {predictResult.attributed_sensor || 'None (Nominal)'}
+                                    </div>
+                                </div>
+                                {predictResult.attribution_summary && (
+                                    <div className="col-span-2 md:col-span-4 p-3 bg-[#0B231E] rounded border border-[#1C4B40] text-xs text-[#EFEFE7] leading-relaxed">
+                                        <div className="text-[#C7F36B] font-bold mb-1">
+                                            Root Cause Attribution: {predictResult.attribution_summary.hypothesis_title}
+                                        </div>
+                                        <div className="text-[#A0ABA4]">
+                                            {predictResult.attribution_summary.engineering_rationale}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        ) : (
+                            <div className="text-xs text-[#A0ABA4] flex items-center justify-between font-mono bg-[#0B231E] p-3 rounded border border-[#1C4B40]">
+                                <span>Click <strong>"Test Live Inference"</strong> to dispatch {selectedPump?.id || 'PUMP_001'} telemetry to the Railway ExtraTrees model and verify live response.</span>
+                                <span className="text-[#C7F36B] font-bold">READY</span>
+                            </div>
+                        )}
                     </div>
                 </div>
             </div>

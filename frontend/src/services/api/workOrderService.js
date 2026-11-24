@@ -5,12 +5,73 @@
  * and Lockout/Tagout (LOTO) safety checklists.
  */
 
-import apiClient from './apiClient';
+import apiClient, { aiApiClient } from './apiClient';
 import { ENDPOINTS } from './endpoints';
 import { withMockFallback } from './config';
 import { mockWorkOrderHandler } from '../../mocks/mockHandlers';
 
 export const workOrderService = {
+    /**
+     * Generate formal AI Work Order via Railway RAG & FMEA service (/ai/work-order)
+     */
+    generateAIWorkOrder: async ({ pumpId, sensorDiagnostics } = {}) => {
+        return withMockFallback(
+            async () => {
+                const response = await aiApiClient.post('/ai/work-order', {
+                    pump_id: pumpId || 'PUMP_001',
+                    sensor_diagnostics: sensorDiagnostics || {
+                        status: 'CRITICAL',
+                        attributed_sensor: 'sensor_13',
+                        subsystem: 'Flexible Coupling Pedestal',
+                        deviation_z_score: 4.82,
+                        health_index_pct: 38.5,
+                        risk_score: 0.412
+                    }
+                });
+                return {
+                    success: true,
+                    data: response.data,
+                    isLiveAI: true
+                };
+            },
+            async () => {
+                return {
+                    success: true,
+                    data: {
+                        work_order_id: `WO-${pumpId || 'P-04'}-AUTO`,
+                        pump_id: pumpId || 'P-04',
+                        generated_at: new Date().toISOString(),
+                        urgency: 'CRITICAL — Immediate Inspection within 30m',
+                        failure_diagnosis: 'Mechanical Anomaly - Coupling Misalignment & Bearing Degradation',
+                        standards_reference: 'ISO 10816-3 Class II & ANSI/HI 9.6',
+                        immediate_mitigation: [
+                            'Trip and isolate pump from power grid immediately.',
+                            'Notify operations to switch to backup secondary irrigation feed.'
+                        ],
+                        loto_safety_steps: [
+                            'Perform Lockout/Tagout (LOTO) on primary 480V MCC breaker.',
+                            'Verify zero energy state with calibrated multimeter.'
+                        ],
+                        inspection_checklist: [
+                            'Inspect pump shaft alignment and coupling elastomeric insert.',
+                            'Check bearings for excessive play, vibration, or thermal discoloration.',
+                            'Examine impeller vanes for cavitation pitting.'
+                        ],
+                        required_parts_and_tools: [
+                            'Replacement mechanical seal kit',
+                            'Precision laser alignment tool',
+                            'Digital vibration analyzer'
+                        ],
+                        estimated_downtime_hours: 4.0,
+                        llm_generated: false
+                    },
+                    isLiveAI: false
+                };
+            },
+            'generateAIWorkOrder',
+            true
+        );
+    },
     /**
      * Fetch work orders list with optional status or pump filters
      */

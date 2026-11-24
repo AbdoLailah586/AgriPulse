@@ -9,11 +9,21 @@
  */
 
 import axios from 'axios';
-import { API_BASE_URL } from './config';
+import { API_BASE_URL, AI_API_BASE_URL } from './config';
 
-const apiClient = axios.create({
+export const apiClient = axios.create({
     baseURL: API_BASE_URL,
     timeout: 15000,
+    headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+    }
+});
+
+// Dedicated client for Railway AI services (Predict, RAG Assistant Chat, AI Work Orders)
+export const aiApiClient = axios.create({
+    baseURL: AI_API_BASE_URL,
+    timeout: 30000, // 30s timeout for LLM generation
     headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json'

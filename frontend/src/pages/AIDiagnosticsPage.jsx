@@ -10,7 +10,7 @@ import {
     SMART_PUMPS, RAG_TECHNICAL_DOCUMENTS, 
     DATA_PROVENANCE 
 } from '../services/agriPulseData';
-import { assistantService } from '../services/api';
+import { assistantService, pumpService } from '../services/api';
 
 const SUGGESTED_DIAGNOSTIC_QUESTIONS = [
     {
@@ -60,8 +60,16 @@ const AIDiagnosticsPage = () => {
     const [isLoading, setIsLoading] = useState(false);
     const [aiGatewayError, setAiGatewayError] = useState(null);
     const [isCopied, setIsCopied] = useState(false);
+    const [aiOnline, setAiOnline] = useState(true);
 
     const chatEndRef = useRef(null);
+
+    // Check Railway AI status on mount
+    useEffect(() => {
+        pumpService.getAIServiceHealth()
+            .then(res => setAiOnline(res.isLive !== false))
+            .catch(() => setAiOnline(false));
+    }, []);
 
     // Auto-scroll chat
     useEffect(() => {
@@ -201,6 +209,10 @@ const AIDiagnosticsPage = () => {
                             </span>
                             <span className="text-[0.65rem] font-mono px-2 py-0.5 rounded bg-[#173F35] text-[#C7F36B]">
                                 Grounded in {selectedPump.id}
+                            </span>
+                            <span className="flex items-center gap-1.5 text-[0.65rem] font-mono px-2 py-0.5 rounded bg-[#173F35] text-[#C7F36B] border border-[#2D6B5D]">
+                                <span className={`w-1.5 h-1.5 rounded-full ${aiOnline ? 'bg-[#C7F36B] animate-pulse' : 'bg-[#E7A944]'}`}></span>
+                                {aiOnline ? 'Railway AI Live (Llama-3.3-70B)' : 'Standard Fallback'}
                             </span>
                         </div>
                         <button
