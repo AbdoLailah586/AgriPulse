@@ -1,8 +1,9 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { 
     ScanEye, Upload, Eye, EyeOff, CheckCircle2, 
     AlertTriangle, Sparkles, Droplets, Info, 
-    RefreshCw, ArrowRight, Layers, FileImage
+    RefreshCw, ArrowRight, Layers, FileImage,
+    Camera, SwitchCamera, VideoOff
 } from 'lucide-react';
 import { FIELD_VISION_SAMPLES, DATA_PROVENANCE } from '../services/agriPulseData';
 import { cropScanService } from '../services/api';
@@ -16,6 +17,108 @@ const FieldVisionPage = () => {
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [error, setError] = useState(null);
     const fileInputRef = useRef(null);
+
+    // Live Mobile / Webcam Camera Capture State
+    const [isCameraOpen, setIsCameraOpen] = useState(false);
+    const [facingMode, setFacingMode] = useState('environment');
+    const videoRef = useRef(null);
+    const canvasRef = useRef(null);
+    const streamRef = useRef(null);
+
+    const stopCameraStream = () => {
+        if (streamRef.current) {
+            streamRef.current.getTracks().forEach((track) => track.stop());
+            streamRef.current = null;
+        }
+        if (videoRef.current) {
+            videoRef.current.srcObject = null;
+        }
+    };
+
+    const startCamera = async (requestedFacing = facingMode) => {
+        setError(null);
+        if (!navigator?.mediaDevices?.getUserMedia) {
+            setError('Camera API unavailable. Please access via HTTPS or upload an image file.');
+            return;
+        }
+        stopCameraStream();
+        try {
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: { ideal: requestedFacing }, width: { ideal: 1280 }, height: { ideal: 960 } },
+                    audio: false
+                });
+            } catch {
+                // Fallback to any available video camera
+                stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            }
+            streamRef.current = stream;
+            setIsCameraOpen(true);
+            setUploadedImage(null);
+            setTimeout(() => {
+                if (videoRef.current && streamRef.current) {
+                    videoRef.current.srcObject = streamRef.current;
+                    videoRef.current.play().catch(() => {});
+                }
+            }, 50);
+        } catch (err) {
+            console.warn('Camera access failed:', err);
+            setError('Unable to access camera. Check browser camera permissions or use Upload Image.');
+            setIsCameraOpen(false);
+        }
+    };
+
+    const closeCamera = () => {
+        stopCameraStream();
+        setIsCameraOpen(false);
+    };
+
+    const toggleCameraFacing = () => {
+        const nextMode = facingMode === 'environment' ? 'user' : 'environment';
+        setFacingMode(nextMode);
+        if (isCameraOpen) {
+            startCamera(nextMode);
+        }
+    };
+
+    const captureAndAnalyzeFrame = () => {
+        const video = videoRef.current;
+        const canvas = canvasRef.current;
+        if (!video || !canvas) return;
+
+        const w = video.videoWidth || 1280;
+        const h = video.videoHeight || 720;
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0, w, h);
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        setUploadedImage(dataUrl);
+        closeCamera();
+
+        canvas.toBlob(async (blob) => {
+            if (!blob) return;
+            const capturedFile = new File([blob], `field-capture-${Date.now()}.jpg`, { type: 'image/jpeg' });
+            setIsAnalyzing(true);
+            setError(null);
+            try {
+                const response = await cropScanService.analyzeCropImage(capturedFile);
+                const sample = response.sample || response.data || response;
+                setAnalysisResult(sample);
+            } catch (err) {
+                console.warn('Live capture scan failed:', err);
+                setError(err.userMessage || 'Failed to complete vision inference');
+            } finally {
+                setIsAnalyzing(false);
+            }
+        }, 'image/jpeg', 0.92);
+    };
+
+    useEffect(() => {
+        return () => stopCameraStream();
+    }, []);
 
     const currentSample = FIELD_VISION_SAMPLES[selectedSampleIndex];
     const activeData = uploadedImage && analysisResult ? analysisResult : currentSample;
@@ -73,6 +176,7 @@ const FieldVisionPage = () => {
                             <button
                                 key={sample.id}
                                 onClick={() => {
+                                    closeCamera();
                                     setSelectedSampleIndex(idx);
                                     setUploadedImage(null);
                                 }}
@@ -108,26 +212,47 @@ const FieldVisionPage = () => {
                 {/* Spacious Visual Canvas (7 cols) */}
                 <div className="lg:col-span-7 bg-white border border-[#E6E5DC] rounded-lg p-5 shadow-sm space-y-4">
                     {/* Canvas Controls */}
-                    <div className="flex items-center justify-between pb-3 border-b border-[#F0EFEA]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#F0EFEA]">
                         <div className="flex items-center gap-2">
                             <span className="text-xs font-bold text-[#173F35] uppercase tracking-wider">
-                                {uploadedImage ? "User Uploaded Aerial Foliage" : currentSample.title}
+                                {isCameraOpen
+                                    ? `Live Camera Feed (${facingMode === 'environment' ? 'Rear' : 'Front'})`
+                                    : uploadedImage
+                                    ? "Captured / Uploaded Field Foliage"
+                                    : currentSample.title}
                             </span>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                            {!isCameraOpen && (
+                                <button
+                                    onClick={() => setShowAnnotations(!showAnnotations)}
+                                    className={`agri-btn text-[0.72rem] py-1 px-2.5 ${
+                                        showAnnotations ? 'agri-btn-primary' : 'agri-btn-outline'
+                                    }`}
+                                >
+                                    {showAnnotations ? <Eye size={13} /> : <EyeOff size={13} />}
+                                    <span>{showAnnotations ? "Annotations Active" : "Original View"}</span>
+                                </button>
+                            )}
+
                             <button
-                                onClick={() => setShowAnnotations(!showAnnotations)}
+                                onClick={() => (isCameraOpen ? closeCamera() : startCamera(facingMode))}
                                 className={`agri-btn text-[0.72rem] py-1 px-2.5 ${
-                                    showAnnotations ? 'agri-btn-primary' : 'agri-btn-outline'
+                                    isCameraOpen
+                                        ? 'bg-[#D94C45] text-white hover:bg-[#b83b35]'
+                                        : 'bg-[#173F35] text-[#C7F36B] hover:bg-[#102D27]'
                                 }`}
                             >
-                                {showAnnotations ? <Eye size={13} /> : <EyeOff size={13} />}
-                                <span>{showAnnotations ? "Annotations Active" : "Original View"}</span>
+                                {isCameraOpen ? <VideoOff size={13} /> : <Camera size={13} />}
+                                <span>{isCameraOpen ? "Close Camera" : "Live Camera"}</span>
                             </button>
 
                             <button
-                                onClick={() => fileInputRef.current?.click()}
+                                onClick={() => {
+                                    closeCamera();
+                                    fileInputRef.current?.click();
+                                }}
                                 className="agri-btn agri-btn-outline text-[0.72rem] py-1 px-2.5"
                             >
                                 <Upload size={13} />
@@ -140,12 +265,50 @@ const FieldVisionPage = () => {
                                 accept="image/*"
                                 className="hidden"
                             />
+                            <canvas ref={canvasRef} className="hidden" />
                         </div>
                     </div>
 
-                    {/* Image Box with Simulated Bounding Boxes */}
+                    {/* Image Box with Live Camera or Simulated Bounding Boxes */}
                     <div className="relative w-full aspect-[4/3] bg-[#102D27] rounded-lg overflow-hidden flex items-center justify-center border border-[#1C4B40] shadow-inner select-none">
-                        {isAnalyzing ? (
+                        {isCameraOpen ? (
+                            <div className="relative w-full h-full bg-black">
+                                <video
+                                    ref={videoRef}
+                                    autoPlay
+                                    playsInline
+                                    muted
+                                    className="w-full h-full object-cover"
+                                />
+                                {/* Targeting Reticle */}
+                                <div className="absolute inset-8 border-2 border-dashed border-[#C7F36B]/60 rounded-lg pointer-events-none flex items-start justify-between p-2">
+                                    <span className="bg-[#102D27]/80 text-[#C7F36B] text-[0.65rem] font-mono px-2 py-0.5 rounded">
+                                        LIVE FOLIAR SCANNER
+                                    </span>
+                                    <span className="bg-[#102D27]/80 text-white text-[0.65rem] font-mono px-2 py-0.5 rounded">
+                                        Center leaf inside frame
+                                    </span>
+                                </div>
+                                {/* Live Capture Action Bar */}
+                                <div className="absolute bottom-3 inset-x-0 flex items-center justify-center gap-3 px-4">
+                                    <button
+                                        onClick={toggleCameraFacing}
+                                        className="px-3 py-2 rounded-full bg-[#102D27]/90 border border-[#C7F36B]/40 text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-[#173F35]"
+                                        title="Switch Front / Rear Camera"
+                                    >
+                                        <SwitchCamera size={15} />
+                                        <span>Flip</span>
+                                    </button>
+                                    <button
+                                        onClick={captureAndAnalyzeFrame}
+                                        className="px-5 py-2 rounded-full bg-[#C7F36B] text-[#173F35] text-xs font-extrabold flex items-center gap-2 shadow-lg hover:bg-[#b5e357]"
+                                    >
+                                        <Camera size={16} />
+                                        <span>Capture &amp; Analyze Leaf</span>
+                                    </button>
+                                </div>
+                            </div>
+                        ) : isAnalyzing ? (
                             <div className="flex flex-col items-center justify-center gap-3 text-white">
                                 <RefreshCw size={28} className="animate-spin text-[#C7F36B]" />
                                 <span className="font-mono text-xs text-[#C7F36B]">
