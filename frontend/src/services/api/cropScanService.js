@@ -7,7 +7,7 @@
 
 import apiClient from './apiClient';
 import { ENDPOINTS } from './endpoints';
-import { withMockFallback } from './config';
+import { AI_API_BASE_URL, withMockFallback } from './config';
 import { mockCropScanHandler } from '../../mocks/mockHandlers';
 
 export const cropScanService = {
@@ -35,8 +35,17 @@ export const cropScanService = {
                     headers['Content-Type'] = 'multipart/form-data';
                 }
 
-                const response = await apiClient.post(ENDPOINTS.CROP_SCAN.ANALYZE, body, { headers });
-                return response.data;
+                try {
+                    const response = await apiClient.post(ENDPOINTS.CROP_SCAN.ANALYZE, body, { headers });
+                    return response.data;
+                } catch (_localErr) {
+                    const res = await fetch(`${AI_API_BASE_URL}/api${ENDPOINTS.CROP_SCAN.ANALYZE}`, {
+                        method: 'POST',
+                        body,
+                    });
+                    if (!res.ok) throw new Error(`Railway CV HTTP ${res.status}`);
+                    return await res.json();
+                }
             },
             async () => {
                 return await mockCropScanHandler.analyzeImage(fileOrFormData);

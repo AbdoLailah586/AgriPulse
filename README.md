@@ -203,24 +203,25 @@ API interactive Swagger docs are available at `http://localhost:8000/docs`. Fron
 
 ---
 
-## 6. Verification Results Summary
+## 6. Cloud Production & Local Verification Summary
+
+**Live Unified Cloud Gateway (Railway + Neon PostgreSQL):** `https://agripulse-production-b71c44e1.up.railway.app` (`/docs`)
+- Deployed via lightweight `Dockerfile` (`python:3.13-slim`, `requirements-cloud.txt` — CPU `onnxruntime` + `chromadb` ONNX + `scikit-learn` + `psycopg`), wired to Neon PostgreSQL (`DATABASE_URL`), **Gemini (`gemini-2.5-flash`)**, and **Groq (`openai/gpt-oss-120b`)**.
+- Verified Live Cloud Endpoints: `/health` (`200 HEALTHY`, `version 3.0.0`, `neonPostgres: connected`, `cvLeafVisionONNX: ready`, `cvFruitRipenessONNX: ready`), `/api/v1/pumps` (`6` pumps), `/predict` (`buffer_ready: true`, Weibull `rul_hours`), `/ai/work-order` (`llm_generated: true`), `/ai/chat` (grounded in ChromaDB + FMEA), `/api/v1/crop-scan` (`leaf` & `ripeness` ONNX `isLiveModel: true`), and `/api/v1/crop-scan/history` persisted to Neon.
 
 All verification commands below were executed on the final workspace state:
 
 | Suite / Check | Command | Observed Result |
 | :--- | :--- | :--- |
-| **Unified System Integration Suite** | `.\.venv\Scripts\python.exe -m pytest backend\tests\test_unified_system.py -v` | **`6 passed in 20.56s`** (`test_ml_warmup_and_event6_degradation`, `test_stagnation_catches_sensor13_without_false_positives`, `test_rag_chat_and_work_order`, `test_agro_hydraulic_correlator_cases`, `test_neon_and_fastapi_gateway`, `test_cv_crop_scan_endpoints_and_neon_persistence`) |
+| **Unified System Integration Suite** | `.\.venv\Scripts\python.exe -m pytest backend\tests\test_unified_system.py -v` | **`6 passed`** (with live Gemini/Groq RAG, ML warmup, `sensor_13` stagnation, Correlator, Neon PostgreSQL, and `LeafVision` + `FruitRipeness` ONNX scans) |
 | **FruitVision Package Unit Tests** | `.\.venv\Scripts\python.exe -m pytest cv\fruit-vision\tests -q` | **`22 passed in 30.51s`** |
 | **ML Adversarial Stress Suite** | `.\.venv\Scripts\python.exe ml\scripts\stress_test_suite.py` | **All 4 stress tests passed** (`3.28 ms/req` over 650 inferences; 0 false stagnation alarms) |
 | **Event 6 Historical Replay** | `.\.venv\Scripts\python.exe ml\scripts\replay_event6.py` | **PASSED** (`WARNING` Min 114 -> `CRITICAL` Min 125, `RUL=14h`, Sensor=`sensor_13`) |
-| **Frontend Production Build** | `cd frontend && npm run build` | **Built cleanly in `11.56s`** (`dist/` bundles verified) |
-| **Neon PostgreSQL Schema & Seed** | `backend/database/db.py` (`neondb`, PostgreSQL 19.0) | Live connected (`6` pumps, `3` sectors, `31` telemetry rows, `7` Weibull rows, `3` alerts, `2` work orders, `5` LOTO steps, `8` FMEA RAG docs, `2` persisted crop scans) |
+| **Frontend Production Build** | `cd frontend && npm run build` | **Built cleanly** with `VITE_AI_SERVICE_URL=https://agripulse-production-b71c44e1.up.railway.app` |
 
 ---
 
-## 7. Known Gaps & Next Steps for Field Deployment
+## 7. Remaining Field Hardware & Dataset Items
 
-1. **LLM API Keys (`.env`):** `GEMINI_API_KEY` / `GROQ_API_KEY` are intentionally left blank in `.env.example`. Without a cloud key set at runtime, RAG chat and LOTO work orders run via grounded deterministic ChromaDB + FMEA synthesis (`llm_generated: false`), matching the live Railway behavior observed on `/ai/work-order`. Adding either key enables full conversational phrasing immediately.
-2. **Physical ESP32 Calibration:** Firmware/hardware assembly (`ADXL345` I2C addresses `0x53` & `0x1D`, `ACS712` zero-current offset calibration, `YF-S201B` pulse factor) must be calibrated on the physical 12V benchtop rig when flashing the ESP32 to post live packets to `POST /api/v1/telemetry/ingest` or `/api/v1/predict`.
-3. **Tree Fruit-Count Task (`fruiting`):** `cv/fruit-vision/configs/fruiting.yaml` (`non_fruiting` vs `fruiting` citrus trees) remains a scaffold pending acquisition of a tree-level citrus canopy dataset (e.g., CitDet); Leaf Pathology (38 classes) and Multi-Fruit Ripeness are fully trained and deployed in ONNX.
-4. **Remote Railway Deployment Sync:** The external URL `https://agripulse-production-e2ec67c4.up.railway.app` hosts the ML team's standalone service (with the pre-fix `diagnostics.py` and without `crop-scan` or Neon DB). Re-deploying the unified root repository (`backend/main.py`) with `DATABASE_URL` configured brings all upgraded endpoints to cloud production.
+1. **Physical ESP32 Calibration & Benchtop Testing:** Firmware/hardware assembly (`ADXL345` I2C addresses `0x53` & `0x1D`, `ACS712` zero-current offset calibration, `YF-S201B` pulse factor) must be calibrated on the physical 12V benchtop rig when flashing the ESP32 to stream live packets to `POST /api/v1/telemetry/ingest` or `/api/v1/predict`.
+2. **Tree Fruit-Count Task (`fruiting`):** `cv/fruit-vision/configs/fruiting.yaml` (`non_fruiting` vs `fruiting` citrus trees) remains a configuration scaffold pending a tree-level citrus canopy dataset (e.g., CitDet); Leaf Pathology (38 classes) and Multi-Fruit Ripeness are fully trained and live on both local and Railway ONNX endpoints.

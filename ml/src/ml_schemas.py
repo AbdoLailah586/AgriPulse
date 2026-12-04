@@ -85,7 +85,7 @@ class AIChatRequest(BaseModel):
 class AIChatResponse(BaseModel):
     response: str
     timestamp: datetime
-    model: str = "llama-3.3-70b-versatile"
+    model: str = "gemini-2.5-flash"
     data_provenance: Optional[str] = "RAG_CHROMA_FMEA"
     sources: Optional[List[str]] = None
 

@@ -220,7 +220,7 @@ const AIDiagnosticsPage = () => {
                             </span>
                             <span className="flex items-center gap-1.5 text-[0.65rem] font-mono px-2 py-0.5 rounded bg-[#173F35] text-[#C7F36B] border border-[#2D6B5D]">
                                 <span className={`w-1.5 h-1.5 rounded-full ${aiOnline ? 'bg-[#C7F36B] animate-pulse' : 'bg-[#E7A944]'}`}></span>
-                                {aiOnline ? 'Railway AI Live (Llama-3.3-70B)' : 'Standard Fallback'}
+                                {aiOnline ? 'Cloud RAG Live (Gemini + Groq)' : 'Standard Fallback'}
                             </span>
                         </div>
                         <button
