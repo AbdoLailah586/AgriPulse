@@ -15,17 +15,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from dotenv import load_dotenv
+
 logger = logging.getLogger("agripulse.rag")
 
 RAG_DIR = Path(__file__).resolve().parent
 ROOT_DIR = RAG_DIR.parent
+load_dotenv(ROOT_DIR / ".env", override=False)
 FMEA_DIR = RAG_DIR / "kb" / "fmea"
 MANUALS_DIR = RAG_DIR / "kb" / "manuals"
 DOCS_TSNEM_DIR = ROOT_DIR / "docs" / "tsnem"
 DEFAULT_DB_DIR = RAG_DIR / "chroma_db"
 
 DB_DIR = os.getenv("CHROMA_DB_DIR", str(DEFAULT_DB_DIR))
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 _embeddings = None
 _vector_store = None
@@ -62,19 +65,25 @@ def get_available_gemini_models(api_key: str) -> List[str]:
         import requests
         url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
         res = requests.get(url, timeout=8)
+        excluded_tokens = ("tts", "image", "audio", "robotics", "computer-use", "embedding", "aqa", "live", "veo")
         if res.status_code == 200:
             for m in res.json().get("models", []):
                 if "generateContent" in m.get("supportedGenerationMethods", []):
                     name = m.get("name", "")
                     if name.startswith("models/"):
                         name = name[7:]
-                    if name:
+                    lower = name.lower()
+                    if name and not any(tok in lower for tok in excluded_tokens):
                         discovered.append(name)
     except Exception as e:
         logger.warning(f"Could not fetch Gemini model list: {e}")
 
     if discovered:
-        discovered.sort(key=lambda x: (0 if "flash" in x else (1 if "pro" in x else 2)))
+        discovered.sort(key=lambda x: (
+            0 if x in ("gemini-2.5-flash", "gemini-2.0-flash")
+            else (1 if "flash" in x and "preview" not in x and "lite" not in x
+            else (2 if "flash" in x else (3 if "pro" in x else 4)))
+        ))
         _cached_gemini_models = discovered
         return _cached_gemini_models
 
@@ -173,6 +182,35 @@ def _native_chroma_query(query_text: str, k: int = 4) -> List[Tuple[str, str]]:
         return []
 
 
+def _select_active_groq_model(api_key: str) -> str:
+    """Prefers configured GROQ_MODEL if active on the account, otherwise picks the best active chat model."""
+    preferred = os.getenv("GROQ_MODEL", GROQ_MODEL)
+    try:
+        import requests
+        r = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            skip = ("whisper", "orpheus", "prompt-guard", "safeguard", "guard")
+            ids = [
+                m["id"]
+                for m in r.json().get("data", [])
+                if m.get("active", True) and m.get("id") and not any(s in m["id"].lower() for s in skip)
+            ]
+            if preferred in ids:
+                return preferred
+            for cand in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+                if cand in ids:
+                    return cand
+            if ids:
+                return ids[0]
+    except Exception as e:
+        logger.warning(f"Could not fetch Groq models list: {e}")
+    return preferred
+
+
 def get_llm():
     global _llm
     if _llm is not None:
@@ -184,7 +222,8 @@ def get_llm():
 
     try:
         from langchain_groq import ChatGroq
-        _llm = ChatGroq(model=GROQ_MODEL, api_key=api_key, temperature=0.15, max_retries=2, timeout=30)
+        model_id = _select_active_groq_model(api_key)
+        _llm = ChatGroq(model=model_id, api_key=api_key, temperature=0.15, max_retries=2, timeout=30)
         return _llm
     except Exception as e:
         logger.warning(f"Failed to initialize ChatGroq: {e}")

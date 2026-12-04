@@ -1,0 +1,20 @@
+.env
+.venv/
+.git/
+__pycache__/
+*.pyc
+*.pyo
+*.pt
+*.pth
+*.zip
+.pytest_cache/
+frontend/
+fruit-vision (2)/
+HANDOVER.md
+cv/data/
+cv/fruit-vision/
+data/
+reports/
+iot/
+AgriPulse*
+ml/models/v1/
