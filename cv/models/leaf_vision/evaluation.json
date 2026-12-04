@@ -1,0 +1,7 @@
+{
+  "val_accuracy": 0.9915,
+  "test_accuracy": 0.9863,
+  "test_macro_f1": 0.9828,
+  "test_samples": 10849,
+  "onnx_parity_max_diff": 7e-06
+}

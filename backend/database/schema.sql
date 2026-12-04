@@ -114,12 +114,19 @@ CREATE TABLE IF NOT EXISTS irrigation_sectors (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Add foreign key constraint to user_profiles now that irrigation_sectors exists
-ALTER TABLE user_profiles 
-    ADD CONSTRAINT fk_profile_sector 
-    FOREIGN KEY (assigned_sector_id) 
-    REFERENCES irrigation_sectors(id) 
-    ON DELETE SET NULL;
+-- Add foreign key constraint idempotently now that irrigation_sectors exists
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'fk_profile_sector'
+    ) THEN
+        ALTER TABLE user_profiles
+            ADD CONSTRAINT fk_profile_sector
+            FOREIGN KEY (assigned_sector_id)
+            REFERENCES irrigation_sectors(id)
+            ON DELETE SET NULL;
+    END IF;
+END $$;
 
 -- =====================================================================
 -- 4. PUMP ASSETS & DIGITAL TWIN SPECIFICATIONS

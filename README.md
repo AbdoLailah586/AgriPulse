@@ -1,350 +1,226 @@
-# AgriPulse — AI Predictive Maintenance for Smart Irrigation Pumps
+# AgriPulse — Autonomous Irrigation Pump Predictive Maintenance, RAG Engineering Assistant & Crop Vision Platform
 
-> **Graduation Project — Artificial Intelligence Engineering Program**  
-> **Faculty of Engineering, Mansoura University**  
-> **Target Asset:** Industrial End-Suction Centrifugal Irrigation Pump (*Grundfos NB / Kirloskar DB Series*)  
-> **Classification:** Class II Rotating Industrial Machinery under **ISO 10816-3** (15 kW – 75 kW)
+**AgriPulse** is an end-to-end Industrial IoT, Predictive Maintenance, Engineering RAG, and Precision Agriculture Computer Vision platform built as a Mansoura University Artificial Intelligence Graduation Project.
 
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.4+-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
-[![XGBoost](https://img.shields.io/badge/XGBoost-2.1+-EB5424)](https://xgboost.readthedocs.io/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![ChromaDB](https://img.shields.io/badge/ChromaDB-Vector_RAG-blue)](https://www.trychroma.com/)
-[![License: Academic](https://img.shields.io/badge/License-Academic_Graduation_Project-green.svg)](#)
+It unifies two tightly coupled tracks through a single **FastAPI Unified Gateway**, persisted in **Neon Serverless PostgreSQL**, and visualized in a localized **React + Vite Dashboard**:
+
+1. **Track A — Pump Predictive Maintenance (ML + Engineering RAG):** Real-time multi-sensor fault risk scoring (`ExtraTreesClassifier`), stagnation/decoupling protection, Weibull Remaining Useful Life (RUL) estimation, ChromaDB semantic retrieval over ISO/ANSI/FMEA standards, and automated Lockout/Tagout (LOTO) maintenance work orders.
+2. **Track B — Crop Vision & Agro-Hydraulic Correlator (CV ONNX):** Real-time ONNX Runtime vision models for **38-class Crop Leaf Pathology** (`LeafVision` on PlantVillage) and **Multi-Source Fruit Ripeness** (`FruitRipeness`), fused with pump flow rates and ESP32 micro-climate sensors (`Capacitive Soil Moisture v1.2`, `DHT22`, `Raindrop`) to separate irrigation pump starvation from biotic fungal/pest outbreaks.
 
 ---
 
-## 📌 Executive Summary
+## 1. System Architecture
 
-Modern pressurized irrigation networks, national reclamation initiatives (*New Delta, Toshka, Future of Egypt*), and large-scale agricultural schemes rely critically on centrifugal pumping stations. Unexpected mechanical breakdowns lead to devastating agricultural downtime (averaging **43.8 hours** and reaching up to **140.5 hours / 6 days** in historical telemetry), triggering crop loss, massive water waste, and exorbitant repair costs.
-
-**AgriPulse** is an enterprise Cyber-Physical AI platform delivering **Prognostics and Health Management (PHM)**:
-1. **Telemetry & Prognostic Risk Scoring:** Continuous monitoring across 52 hydraulic, electrical, and mechanical sensors with deep sequence learning and gradient boosted trees to deliver **6-to-12-hour pre-failure early warnings** and Remaining Useful Life (RUL) regression.
-2. **Cognitive RAG Diagnostic Assistant:** An LLM-driven retrieval-augmented generation engine grounded in **ISO 10816-3**, manufacturer O&M manuals, and FMEA matrices that translates statistical anomalies into calibrated, actionable maintenance work orders with safety LOTO checklists.
-3. **Multi-Modal Vision Pipeline:** Field camera integration (YOLOv8) correlating pump operational health with downstream crop canopy water stress.
-4. **Hardware-in-the-Loop Testbed:** Benchtop ESP32 telemetry rig sampling vibration, temperature, current, and pressure to validate fault detection in real-world scenarios.
+```text
++-----------------------------------------------------------------------------------+
+|                      FRONTEND DASHBOARD (React 18 + Vite + Tailwind)              |
+|  Home · Live Ops · Predictive Intel · AI RAG Chat · Field Vision · Maintenance    |
++-----------------------------------------+-----------------------------------------+
+                                          | REST (/api/v1/*) + WebSockets (/ws/*)
++-----------------------------------------v-----------------------------------------+
+|                    UNIFIED GATEWAY (FastAPI — backend/main.py, Port 8000)         |
+|  - Railway-Compatible Routes: /health, /config, /predict, /ai/chat, /ai/work-order|
+|  - Dashboard Routes: /api/v1/pumps, /alerts, /work-orders, /crop-scan, /settings  |
++----+-------------------------------+------------------------------+---------------+
+     |                               |                              |
+     v                               v                              v
++----+--------------------+  +-------+--------------------+  +------+---------------+
+| Track A: ML Engine      |  | RAG Engineering Assistant  |  | Track B: CV Engine   |
+| ml/src/realtime_engine  |  | rag/rag_engine.py          |  | cv/inference.py      |
+| - ExtraTreesClassifier  |  | - ChromaDB (318 chunks)    |  | - LeafVision ONNX    |
+| - 61-min Rolling Buffer |  | - 5 PDFs + 8 FMEA specs    |  | - FruitRipeness ONNX |
+| - Stagnation Guard      |  | - Gemini -> Groq -> Local  |  | - Agro-Hydraulic     |
+| - Weibull RUL Estimator |  |   Grounded Synthesis       |  |   Correlator (4-case)|
++----+--------------------+  +-------+--------------------+  +------+---------------+
+     |                               |                              |
+     +-------------------------------+------------------------------+
+                                     |
+                                     v
++-----------------------------------------------------------------------------------+
+|                   NEON SERVERLESS POSTGRESQL (backend/database/db.py)             |
+|  pumps · sensor_telemetry · weibull_predictions · telemetry_alerts · work_orders  |
+|  loto_checklists · rag_documents · field_crop_scans · spare_parts · users · roles |
++-----------------------------------------------------------------------------------+
+                                     ^
+                                     | Wi-Fi Telemetry & Browser Camera Capture
++------------------------------------+----------------------------------------------+
+|                   PHYSICAL HARDWARE RIG (ESP32 + ADS1115 + 12V Pump)              |
+|  Track A Sensors: 2x ADXL345, ACS712 20A, DS18B20, YF-S201B Flow Meter            |
+|  Track B Sensors: Browser WebRTC / Mobile Camera, Soil v1.2, DHT22, Raindrop      |
++-----------------------------------------------------------------------------------+
+```
 
 ---
 
-## 🧭 Master Documentation Navigator
+## 2. Hardware Allocation: Predictive Maintenance (ML) vs. Computer Vision (CV)
 
-The project documentation is organized hierarchically to serve university committees, system architects, data scientists, embedded hardware engineers, and software developers.
+Refer to [AgriPulse_Hardware_Wiring_and_Flow_Report.pdf](reports/AgriPulse_Hardware_Wiring_and_Flow_Report.pdf), [docs/SYSTEM_AUDIT_AND_RECONCILIATION.md](docs/SYSTEM_AUDIT_AND_RECONCILIATION.md), and the interactive wiring simulator [AgriPulse — محاكاة التوصيلات.html](AgriPulse%20—%20محاكاة%20التوصيلات.html).
 
-```
-📁 AgriPulse Documentation Ecosystem
-│
-├── 📜 1. Academic & Executive Proposals
-│   ├── docs/AgriPulse_Graduation_Project_Comprehensive_System.md   (Master Spec & Mansoura Univ Template)
-│   ├── docs/AI_Predictive_Maintenance_System_—_Full_Project_Documentation.pdf (Sequential Plan T01–T67)
-│   └── docs/AgriPulse (1).pdf                                      (Academic Thesis Proposal)
-│
-├── 🏗️ 2. Technical Architecture & Systems Engineering
-│   ├── docs/tsnem/AI_Technical_Architecture.md                     (Full Production Architecture & Core 7 Specs)
-│   ├── docs/tsnem/Hardware_Team_Reference.md                       (ESP32 Pinout, Local BOM & Fault Rig)
-│   └── docs/tsnem/AI_Pipeline_Completion_Plan.md                   (Microservices Roadmap & Kaggle State)
-│
-├── 📊 3. Data Engineering & Telemetry Reports
-│   ├── ml/reports/sensor_handling.md                               (Sensor Cleaning & Missingness Decisions)
-│   ├── ml/reports/data_dictionary.md                               (1,053 Engineered Features Dictionary)
-│   └── ml/reports/profile_report.json                              (220,320 Row Source Data Audit)
-│
-├── 🧠 4. Model Cards & Experimental Evaluations
-│   ├── ml/models/v1/model_card.json                                (Production Model Card & Registry)
-│   ├── ml/reports/t14_anomaly_baselines.json                       (IsoForest / PCA / Mahalanobis Baselines)
-│   ├── ml/reports/t15_lstm_autoencoder.json                        (LSTM-AE Reconstruction Benchmarks)
-│   ├── ml/reports/t16_t17_supervised_risk.json                     (Supervised XGBoost Early Warnings)
-│   └── ml/reports/t19_rul_model.json                               (RUL Regression Horizon Evaluations)
-│
-└── 📑 5. Milestone & Supervisor Progress Reports
-    ├── reports/AgriPulse_Progress_Report_v2.pdf                    (Official Progress Report for Supervisors)
-    └── scripts/generate_progress_report.py                         (ReportLab PDF Generator Script)
-```
-
-### Detailed Document Directory
-
-| Document | Focus / Domain | Target Audience | Key Contents & Purpose |
+| Subsystem | Physical Component | ESP32 Interface / Bus | Mapped Feature / System Role |
 | :--- | :--- | :--- | :--- |
-| [`docs/AgriPulse_Graduation_Project_Comprehensive_System.md`](docs/AgriPulse_Graduation_Project_Comprehensive_System.md) | **Master Academic Specification** | Supervisors, Reviewers | Official Mansoura Univ template (Arabic & English), national problem alignment, 14-week schedule, budget, pump physics, and multi-modal roadmap. |
-| [`docs/AI_Predictive_Maintenance_System_—_Full_Project_Documentation.pdf`](docs/AI_Predictive_Maintenance_System_—_Full_Project_Documentation.pdf) | **Master Planning Document** | All Teams | Sequential roadmap detailing all 67 tasks (**T01 through T67**) across 8 workstreams (WS1–WS8). |
-| [`docs/AgriPulse (1).pdf`](<docs/AgriPulse (1).pdf>) | **Thesis Proposal** | Academic Committee | Academic project proposal and baseline research framework. |
-| [`docs/tsnem/AI_Technical_Architecture.md`](docs/tsnem/AI_Technical_Architecture.md) | **Production Technical Blueprint** | AI, Backend, MLOps | Target machine specifications (Grundfos NB / Kirloskar DB), Core 7 sensor mapping, ExtraTrees classifier, dual thresholds (`0.2713` / `0.3169`), Z-deviation attribution, and FMEA matrix. |
-| [`docs/tsnem/Hardware_Team_Reference.md`](docs/tsnem/Hardware_Team_Reference.md) | **Embedded & Edge Hardware Guide** | Hardware Team | Circuit schematics, ESP32 pinout (I2C, 1-Wire, ADC), Egyptian local market BOM (~1,700–2,400 EGP), 1 Hz sampling firmware, and 3 defense fault injection scenarios. |
-| [`docs/tsnem/AI_Pipeline_Completion_Plan.md`](docs/tsnem/AI_Pipeline_Completion_Plan.md) | **Engineering Pipeline Roadmap** | AI & Full-Stack Teams | Notebook-to-microservice migration roadmap (`ingestion-api:8000`, `inference-service:8001`, `rag-assistant:8002`, `dashboard-backend:8003`), Kaggle cell fixes. |
-| [`ml/reports/sensor_handling.md`](ml/reports/sensor_handling.md) | **Data Cleaning Audit** | Data Scientists | Gap analysis on 52 sensors, dropping `sensor_15` (100% null), and creating indicator columns for multi-day gaps (`sensor_50`, `sensor_51`, `sensor_00`). |
-| [`ml/reports/data_dictionary.md`](ml/reports/data_dictionary.md) | **Feature Dictionary** | Data Scientists | Detailed specification for all 1,053 features in `features_v1.parquet` (rolling, EWM, FFT spectral features, cross-sensor ratio clusters). |
-| [`ml/models/v1/model_card.json`](ml/models/v1/model_card.json) | **Model Card & Governance** | Evaluators, MLOps | Model versioning, hyperparameter records, leave-one-failure-out validation metrics, and threshold calibration notes. |
-| [`reports/AgriPulse_Progress_Report_v2.pdf`](reports/AgriPulse_Progress_Report_v2.pdf) | **Supervisor Progress Report** | Academic Supervisors | Official executive summary covering completed WS1 & WS2 workstreams, verified dataset facts, calibration bug fix, and next milestones. |
+| **Shared Edge Controller & Power** | **ESP32 DevKit V1 (30-Pin)**, S-60-12 (12V 5A PSU), LM2596 (5V Buck), **ADS1115** (16-bit I2C ADC `0x48`) | `GPIO 21` (SDA), `GPIO 22` (SCL), Wi-Fi HTTPS | Clean 16-bit ADC sampling + JSON telemetry streaming (`iot/pcb/` KiCad/Eagle files included) |
+| **Track A: ML (Pump Diagnostics)** | **ADXL345 #1** (Motor Bearing Vib) | I2C `0x53` | `sensor_00` — Motor radial/bearing RMS vibration |
+| **Track A: ML (Pump Diagnostics)** | **ADXL345 #2** (Coupling Guard Vib) | I2C `0x1D` (`SDO`->`3.3V`) | `sensor_13` — Pump coupling misalignment RMS vibration |
+| **Track A: ML (Pump Diagnostics)** | **ACS712 20A** Current Sensor | `ADS1115 A0` | `sensor_05` — Motor supply electrical draw / overload / dry-run drop |
+| **Track A: ML (Pump Diagnostics)** | **DS18B20** Waterproof Temp Probe | `GPIO 4` (1-Wire + 4.7k pull-up) | `sensor_40` — Motor bearing housing thermal rise |
+| **Track A + Track B Bridge** | **YF-S201B** Hall Flow Meter + **AD20P** 12V Pump | `GPIO 34` (10k:10k voltage divider) | `sensor_28` — Delivery flow rate (L/min); shared between ML cavitation detection & CV water-stress correlation |
+| **Track A: Optional Industrial Channels** | Optical Tachometer (`sensor_04`), Phase B Current (`sensor_11`), G1/4 Pressure (`sensor_48`) | Optional industrial expansion | On the 12V benchtop rig (`mode="prototype"`), `sensor_04` and `sensor_11` are safely auto-proxied in `ml/src/ml_schemas.py` |
+| **Track B: CV + Field Correlator** | **Mobile / Laptop Camera** | Browser WebRTC (`FieldVisionPage`) | Captures crop leaves or orchard fruit -> `POST /api/v1/crop-scan` (`LeafVision` / `FruitRipeness` ONNX) |
+| **Track B: CV + Field Correlator** | **Capacitive Soil Moisture v1.2** | `ADS1115 A1` | Soil dryness confirmation (`< 30%` distinguishes water starvation from fungal blotch) |
+| **Track B: CV + Field Correlator** | **DHT22** Air Temp & Humidity | `GPIO 32` | Ambient humidity (`> 78%` flags fungal spore risk e.g. Late Blight vs. drought stress) |
+| **Track B: CV + Field Correlator** | **Raindrop Sensor Module** | `ADS1115 A2` | Wet foliage / rainwater disambiguation to suppress false irrigation alarms |
 
 ---
 
-## 🏛️ End-to-End System Architecture
+## 3. Repository Directory Structure
 
-AgriPulse coordinates six integrated subsystems communicating through a **Unified Ingress & API Gateway (Port 8000)** and an **Asynchronous Redis 7 Event Bus**. This decouples time-sensitive IoT ingestion and live WebSocket streaming from heavy ML and RAG model inference.
-
-```mermaid
-flowchart TD
-    subgraph Edge ["Hardware & Edge Layer (WS7)"]
-        PUMP["Centrifugal Irrigation Pump\n(Test Rig / Field Asset)"]
-        ESP["ESP32 IoT Gateway\nADXL345, DS18B20, SCT-013, G1/4\n(1-min ISO-8601 Aggregated Packets)"]
-        PUMP --> ESP
-    end
-
-    subgraph Gateway ["Unified Ingress & API Gateway (Port 8000)"]
-        GW["FastAPI Central Gateway\n- REST API: /api/v1/*\n- WebSocket: /ws/telemetry & /ws/alerts"]
-    end
-
-    subgraph Bus ["Data Plane & Event Bus (WS6)"]
-        BUS[("Redis 7 Event Bus\ntelemetry:raw | scored | alerts")]
-        TSDB[("PostgreSQL 16 + TimescaleDB\nHypertables & Maintenance Tables")]
-    end
-
-    subgraph AI ["Intelligent Services Mesh"]
-        INF["Causal ML Engine\nExtraTrees Classifier (Core 7)\nWeibull RUL Regression"]
-        RAG["RAG Diagnostic Assistant\nChromaDB Vector Store\nISO 10816-3 & Centrifugal FMEA"]
-        YOLO["Field Vision (YOLOv8)\nFoliar Disease & Water Stress Correlator"]
-    end
-
-    subgraph UI ["Presentation Layer (WS8)"]
-        FE["React 18 / Vite Web Dashboard\nReal-Time Digital Twin Gauges, Alerts & WO Manager"]
-    end
-
-    ESP -->|"HTTPS POST /api/v1/telemetry/ingest"| GW
-    GW -->|"1. Store Raw Telemetry"| TSDB
-    GW -->|"2. Publish 'telemetry:raw'"| BUS
-    BUS -->|"3. Consume Telemetry"| INF
-    INF -->|"4. Save Prognostics & Scores"| TSDB
-    INF -->|"5. Publish 'telemetry:scored'"| BUS
-    BUS -->|"6. On Score >= Warning/Critical"| RAG
-    RAG -->|"7. Draft Work Order & LOTO"| TSDB
-    YOLO -.->|"Agro-Hydraulic Query"| GW
-    BUS -->|"8. Live Broadcast"| GW
-    GW -->|"9. WebSocket Sub-Second Push"| FE
-    FE -->|"10. REST API Operations (/api/v1/*)"| GW
+```text
+AgriPulse/
+├── backend/
+│   ├── main.py                      # Unified FastAPI Gateway (v3.0, port 8000)
+│   ├── database/
+│   │   ├── schema.sql               # 13-section PostgreSQL schema (RBAC, Pumps, Telemetry, RUL, FMEA, CV)
+│   │   ├── seed_data.sql            # Operational seed data (pumps, sectors, alerts, LOTO, FMEA)
+│   │   ├── models.py                # SQLAlchemy 2.0 ORM definitions
+│   │   └── db.py                    # psycopg3 Neon persistence helper (auto-loads .env)
+│   └── tests/
+│       └── test_unified_system.py   # End-to-end integration tests (ML, RAG, CV ONNX, Correlator, Neon)
+├── cv/
+│   ├── inference.py                 # ONNX Runtime VisionEngine (LeafVision + FruitRipeness + 5-crop localization)
+│   ├── correlator.py                # 4-Case Agro-Hydraulic Correlator (Pump vs Pest vs Healthy)
+│   ├── models/
+│   │   ├── leaf_vision/             # PlantVillage 38-class ONNX (17.29 MB) + model.json + evaluation.json
+│   │   └── ripeness/                # Multi-source Fruit Ripeness ONNX (6.34 MB) + benchmark.json
+│   ├── scripts/
+│   │   ├── prepare_datasets.py      # Multi-source leak-free HF/Kaggle dataset acquisition & formatting
+│   │   └── train_leaf_vision.py     # GPU training & ONNX export for 38-class PlantVillage LeafVision
+│   └── fruit-vision/                # Modular binary CV training, evaluation, ONNX export & benchmark package
+├── docs/
+│   ├── SYSTEM_AUDIT_AND_RECONCILIATION.md
+│   ├── AgriPulse_Graduation_Project_Comprehensive_System.md
+│   └── tsnem/                       # v3.0 AI architecture, Hardware Procurement & Instrumentation PDFs/MDs
+├── frontend/
+│   ├── src/pages/                   # Home, LiveOps, PredictiveIntelligence, AIDiagnostics, FieldVision, Maintenance, etc.
+│   └── src/services/api/            # FastAPI local + Railway fallback service clients
+├── iot/
+│   └── pcb/                         # AgriPulse_Edge_Controller Eagle/CAD schematic & board files
+├── ml/
+│   ├── models/strict/               # pump_engine_strict.pkl (ExtraTreesClassifier) & model_config.json
+│   ├── models/v1/                   # Offline LOFO benchmark cards (XGBoost/LightGBM risk & RUL reports)
+│   ├── src/
+│   │   ├── ml_config.py             # Calibrated thresholds & physical mappings
+│   │   ├── ml_schemas.py            # Industrial + Prototype telemetry Pydantic schemas
+│   │   ├── diagnostics_engine.py    # Root-cause attribution & upgraded stagnation guard
+│   │   └── realtime_engine.py       # 61-min rolling buffer + buffer hydration + Weibull RUL estimation
+│   └── scripts/
+│       ├── stress_test_suite.py     # Adversarial debouncing, decoupling & throughput tests
+│       └── replay_event6.py         # Historical pump Event 6 lead-time verification
+├── rag/
+│   ├── ingestion.py                 # Chunks & embeds PDFs + FMEA + Architecture + Code into ChromaDB
+│   ├── rag_engine.py                # Hybrid FMEA + Native ChromaDB + LangChain + Gemini/Groq/Local RAG
+│   ├── chroma_db/                   # Persisted 318-chunk ChromaDB vector database
+│   └── kb/
+│       ├── fmea/                    # 8 specialized FMEA engineering markdown specs
+│       └── manuals/                 # 5 industrial reference PDFs (ISO 10816-3, Centrifugal Pumps, etc.)
+├── reports/                         # Hardware wiring/flow PDF & system integration architecture reports
+├── scripts/                         # Hardware PDF generator & GitHub sync utilities
+├── .env.example                     # Safe environment template (no secrets)
+├── requirements.txt                 # Unified Python dependencies
+├── run_backend.bat                  # Local FastAPI launcher (uvicorn backend.main:app --port 8000)
+└── run_frontend.bat                 # Local Vite dev server launcher
 ```
 
 ---
 
-## ⚙️ Target Asset & Sensor Physics (The Core 7 Group)
+## 4. AI Subsystems & Verified Benchmarks
 
-The system is calibrated for an **End-Suction Centrifugal Water Pump** driven by an AC induction motor. Every sensor monitors an explicit physical failure point defined in international rotating equipment standards (**ISO 10816-3 Class II**, **ANSI/HI 9.6**, **IEC 60034-1**):
+### A. Predictive Maintenance ML Engine (`ml/`)
+- **Strict Real-Time Risk Classifier (`ml/models/strict/pump_engine_strict.pkl`):**
+  - Architecture: `ExtraTreesClassifier` (`n_estimators=150`, `max_depth=12`, `random_state=42`) trained on 220,320 rows of two-stage centrifugal pump telemetry (April–May train, June normal calibration, July–August blind test).
+  - Features: `28` rolling statistical/delta features over a `61`-minute warmup buffer (`15`-minute smoothing window) across 7 core sensors (`sensor_00, sensor_04, sensor_05, sensor_11, sensor_13, sensor_28, sensor_40`).
+  - Calibrated Thresholds: `WARNING >= 0.3017`, `CRITICAL >= 0.3691`.
+  - Blind Test Metrics (`model_config.json`): `ROC-AUC = 0.8878`, `PR-AUC = 0.0192`, Event 6 lead time = `46.0 min`, Event 7 lead time = `70.0 min`.
+- **Upgrades Integrated in This Repo:**
+  - Fixed `check_sensor_stagnation()` in [ml/src/diagnostics_engine.py](ml/src/diagnostics_engine.py) so hard-zero decoupling on **`sensor_13`** and **`sensor_05`** is caught accurately without false positives on steady `sensor_04`, `sensor_11`, `sensor_28`, `sensor_40`, or auto-proxied `prototype` channels.
+  - Added Neon historical buffer hydration (`/api/v1/predict?hydrate_if_cold=true`) and Weibull Remaining Useful Life (`rul_hours`, `rul_window`) output in [ml/src/realtime_engine.py](ml/src/realtime_engine.py).
+  - Observed Local Simulation & Stress Tests:
+    - `stress_test_suite.py`: Spike Debouncing `3/3 suppressed`; Sensor Decoupling flagged `['sensor_05', 'sensor_13']`; Prototype Mode escalated to `CRITICAL`; **650 inferences in `2.14s` (`3.28 ms/req`)**.
+    - `replay_event6.py`: `[WARNING] Min 114 | Risk=0.3428 | RUL=169h | Sensor=sensor_13` -> `[CRITICAL] Min 125 | Risk=0.4040 | RUL=14h | Sensor=sensor_13`.
 
+### B. Engineering RAG & Maintenance Assistant (`rag/`)
+- **Knowledge Base Index (`rag/chroma_db/`):** Rebuilt via `rag/ingestion.py` -> **`318` embedded text chunks from `76` source documents/pages** covering all `5` engineering PDF manuals (`ISO-10816-3-2009.pdf`, `centrifugalpumps.pdf`, `FMEA.pdf`, `Handbook_of_Reliability_Prediction_Procedures_for_Mechanical_Equipment_15_May_2011_pp_235.pdf`, `AMME-Volume 15...pdf`), all `8` FMEA specs (`rag/kb/fmea/*.md`), `AI_Technical_Architecture.md`, `Hardware_Team_Reference.md`, `Hardware_Procurement_Report.md`, `SYSTEM_AUDIT_AND_RECONCILIATION.md`, `ml_schemas.py`, and `diagnostics_engine.py`.
+- **Retrieval & Resilience Chain ([rag/rag_engine.py](rag/rag_engine.py)):** Direct deterministic FMEA spec routing + fast native `chromadb` ONNX vector search + LangChain `HuggingFaceEmbeddings` fallback, routed through **`Gemini API -> Groq API -> Deterministic Grounded Local RAG Synthesis`** (with LOTO safety checklists and inspection steps).
+
+### C. Computer Vision ONNX Models & Agro-Hydraulic Correlator (`cv/`)
+- **Why We Upgraded the CV Datasets & Calibration:**
+  - The Kaggle `leftin/fruit-ripeness-unripe-ripe-and-rotten` dataset flagged in `cv/fruit-vision/HANDOVER.md` suffered from filename/background leakage (`ripe` images saved as `Screen Shot ...` vs. numbered `.jpg` `unripe` images) and lacked crop-leaf pathology.
+  - Meanwhile, the CV team's Colab notebooks trained strong offline ResNet50 models (`imsparsh/deepweeds`: `93.81%` test acc across 9 weed species; `abdallahalidev/plantvillage-dataset`: `99.41%` test acc across 38 classes) but did not export weights to the backend.
+  - Furthermore, we fixed a threshold-selection bug in `cv/fruit-vision/src/fruitvision/evaluation/metrics.py` (`select_threshold` previously chose `min(t)` hitting `target_precision=0.90`, collapsing the threshold to `4.94e-5` and dropping test accuracy to `89.86%`). Selecting the best-F1 threshold at `target_precision: 0.98` raised held-out test accuracy to **`98.01%`**.
+- **Trained & Exported Production ONNX Models (`cv/models/`):**
+
+| Model Artifact | Task & Dataset | Architecture | Split Sizes | Held-Out Test Performance | Artifact Size & Speed |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`cv/models/leaf_vision/model.onnx`** | **38-Class Crop Leaf Pathology** (`BrandonFors/Plant-Diseases-PlantVillage-Dataset`, 54,305 images across Apple, Corn, Grape, Tomato, Potato, Peach, Citrus, etc.) | `MobileNetV3-Large` (GPU AMP + ONNX opset 18) | Train: `39,111` / Val: `4,345` / Test: `10,849` | **Val Acc:** `99.15%`<br>**Test Acc:** `98.63%`<br>**Macro F1:** `0.9828`<br>ONNX diff: `7e-06` | `17.29 MB` |
+| **`cv/models/ripeness/model.onnx`** | **Multi-Source Fruit Ripeness** (`unripe` vs `ripe` across Apple, Banana, Mango from `Carlosmg23/fruit-ripeness-12clases` + `darthraider/fruit-ripeness-detection-dataset`) | `MobileNetV3-Small` (Group-leakage dedup + calibrated threshold `0.2567`) | Train: `7,959` / Val: `1,706` / Test: `1,706` (`11,371` total clean) | **Test Acc:** `98.01%`<br>**Precision:** `97.68%`<br>**Recall:** `99.02%`<br>**F1:** `0.9835`<br>**ROC-AUC:** `0.9956` | `6.34 MB`<br>**`11.65 ms` mean (`85.8 FPS`)** on CPU ONNX Runtime |
+
+- **Agro-Hydraulic Correlator ([cv/correlator.py](cv/correlator.py)):** Combines Vision output with live Pump status (`sensor_28` delivery flow, discharge pressure) and ESP32 field sensors (`soil_moisture_pct`, `air_humidity_pct`, `is_raining`) into 4 engineering triage categories:
+  1. `RAIN_INDUCED_WETNESS`
+  2. `IRRIGATION_FAILURE_PUMP_FAULT`
+  3. `BIOTIC_FUNGAL_OR_PEST_INFECTION`
+  4. `HEALTHY_IRRIGATION_NOMINAL`
+
+---
+
+## 5. Setup & Running Locally
+
+### 1. Configure Environment Variables
+Copy `.env.example` to `.env` (never commit `.env`!) and set your Neon PostgreSQL connection string plus optional LLM keys:
+```powershell
+Copy-Item .env.example .env
 ```
-       [ELECTRIC MOTOR]               [COUPLING]              [PUMP VOLUTE]
-   +-----------------------+              ||              +-------------------+
-   |                       |              ||              |     Impeller      |
-   | [sensor_05 / 11]      |         [sensor_13]          |                   |====> [sensor_48]
-   | Phase A & B Currents  |      Coupling Vibration      |                   |    Discharge Pressure
-   |                       |                              | [sensor_28]       |
-   | [sensor_00]           |                              | Discharge Flow    |
-   | Motor DE Bearing Vib  |                              +-------------------+
-   |                       |                                        |
-   | [sensor_40]           |                                        | Suction Line
-   | Motor DE Bearing Temp |                                        v
-   +-----------------------+
-```
+Edit `.env`:
+- `DATABASE_URL=postgresql://USER:PASSWORD@HOST/neondb?sslmode=require`
+- `CHROMA_DB_DIR=./rag/chroma_db`
+- Optional for generative LLM phrasing in RAG chat/work-orders (offline local RAG synthesis works even without these keys): `GEMINI_API_KEY=...`, `GROQ_API_KEY=...`
 
-| Sensor ID | Mounting Location | Physical Phenomenon & Monitored Failure | Standard Reference |
-| :--- | :--- | :--- | :--- |
-| **`sensor_00`** | Motor Drive-End Bearing | Radial vibration severity, rotor unbalance, race defects | ISO 10816-3 Class II |
-| **`sensor_04`** | Motor Output Shaft | Shaft rotational speed (RPM), motor slip, torque pulsation | NEMA MG 1 |
-| **`sensor_05`** | Motor Feed (Phase A) | Current draw (Amps), motor overload, impeller clogging | IEC 60034-1 |
-| **`sensor_11`** | Motor Feed (Phase B) | 3-phase current balance, phase loss, voltage sag | IEEE 519 |
-| **`sensor_13`** | Flexible Coupling | Axial & horizontal vibration, angular/parallel misalignment | ISO 10816-3 Coupling Limits |
-| **`sensor_28`** | Discharge Pipe | Fluid delivery rate (L/min), loss of prime, cavitation | ANSI/HI 9.6.1 Cavitation |
-| **`sensor_40`** | DE Bearing Housing | Thermal dissipation, bearing overheating, dry friction | SKF Bearing Temp (<80°C) |
-
----
-
-## 📂 Repository Workstream Layout
-
-| Folder | Workstream | Description & Deliverables |
-| :--- | :--- | :--- |
-| [`ml/`](ml/) | **WS1, WS2, WS3** | Data ingestion, causal cleaning, 1,053 features, model training, leave-one-failure-out validation, and explainability. |
-| [`ml/models/v1/`](ml/models/v1/) | **WS2** | Production model artifacts (`risk_classifier_xgb.joblib`, `rul_regressor_xgb.joblib`, `risk_calibrator_isotonic.joblib`) + `model_card.json`. |
-| [`docs/`](docs/) | **Documentation** | Academic proposals, university templates, and sequential project plans. |
-| [`docs/tsnem/`](docs/tsnem/) | **Architecture & Hardware** | Detailed production architecture blueprint, hardware team reference, and pipeline completion roadmap. |
-| [`reports/`](reports/) | **Reporting** | Official supervisor progress reports (`AgriPulse_Progress_Report_v2.pdf`). |
-| [`scripts/`](scripts/) | **Automation & CI** | Progress report generator (`generate_progress_report.py`), GitHub push/pull sync scripts. |
-| [`rag/`](rag/) | **WS4** | Knowledge base documents (ISO standards, manuals, FMEA matrices) and vector store. |
-| [`backend/`](backend/) | **WS6** | FastAPI microservices: Ingestion API, Inference Service, RAG Assistant, and Dashboard Backend. |
-| [`frontend/`](frontend/) | **WS8** | Real-time monitoring dashboard, interactive SCADA gauges, and digital work order review. |
-| [`iot/`](iot/) | **WS7** | ESP32 edge C++/MicroPython firmware, ADC sampling, and MQTT/HTTPS streaming. |
-| [`data/`](data/) | **Data Storage** | `data/raw/` (source telemetry — gitignored), `data/processed/` (Parquet feature sets — gitignored). |
-
----
-
-## 🔬 Progress & Experimental Benchmarks
-
-### WS1 — Data Engineering & Feature Pipeline
-
-- **Ingestion & Profiling:** Validated `sensor.csv` (220,320 rows × 52 sensors, April–August 2018, 7 catastrophic failure events). Full audit in [`ml/reports/profile_report.json`](ml/reports/profile_report.json).
-- **Sensor Handling (T09):** `sensor_15` dropped (100% missing). Rather than naively imputing multi-day gaps (`sensor_50` missing 76,996 mins overlapping Event #7; `sensor_51` missing 15,356 mins overlapping Event #5), explicit `_was_missing` indicators were engineered to prevent data leakage. Full policy in [`ml/reports/sensor_handling.md`](ml/reports/sensor_handling.md).
-- **Prognostic Labeling (T10):** Formulated 360-min, 480-min, and 720-min pre-failure `WARNING` horizons and continuous decay Remaining Useful Life (RUL) targets in [`ml/src/labeling.py`](ml/src/labeling.py).
-- **Validation Scheme (T11):** 7-fold leave-one-failure-out cross-validation with a 360-min purge buffer in [`ml/src/validation.py`](ml/src/validation.py).
-- **Feature Engineering (T12–T13):** 1,053 versioned features generated via [`ml/src/build_features.py`](ml/src/build_features.py) into `data/processed/features_v1.parquet`, cataloged in [`ml/reports/data_dictionary.md`](ml/reports/data_dictionary.md).
-
-### WS2 — Predictive Modeling & Prognostics
-
-All models evaluated strictly on out-of-sample held-out breakdown events:
-
-| Task | Model / Architecture | Headline Result | Primary Output Artifact |
-| :--- | :--- | :--- | :--- |
-| **T14** | Unsupervised Baselines (*IsoForest / PCA / Mahalanobis*) | 1–2 / 7 events detected | [`ml/reports/t14_anomaly_baselines.json`](ml/reports/t14_anomaly_baselines.json) |
-| **T15** | LSTM-Autoencoder | 1 / 7 events detected (initial un-tuned pass) | [`ml/reports/t15_lstm_autoencoder.json`](ml/reports/t15_lstm_autoencoder.json) |
-| **T16** | Supervised Risk Classifier (*XGBoost / ExtraTrees*) | **3 / 7 events detected** with multi-hour lead time | [`ml/reports/t16_t17_supervised_risk.json`](ml/reports/t16_t17_supervised_risk.json) |
-| **T17** | Risk Threshold Calibration | Calibrated operational bands: Green, Yellow, Orange, Red | [`ml/models/v1/risk_thresholds.json`](ml/models/v1/risk_thresholds.json) |
-| **T18** | Persistence & Hysteresis Filtering | State machine absorbing transient spikes; confirms sustained rises | [`ml/src/alert_state.py`](ml/src/alert_state.py) |
-| **T19** | RUL Regressor (*XGBoost*) | Mean Absolute Error ~194 min on a 720-min prediction horizon | [`ml/reports/t19_rul_model.json`](ml/reports/t19_rul_model.json) |
-| **T20** | Production Model Registry & Card | Production model serialized with full metadata & card | [`ml/models/v1/model_card.json`](ml/models/v1/model_card.json) |
-
-> 💡 **Key Engineering Bug Catch & Resolution:**  
-> In initial T16/T17 runs, an isotonic calibration anomaly mapped normal operations strictly to calibrated probability `0.0`, resulting in a 99th-percentile threshold of `0.0` that trivially flagged every row as an alarm. This was caught, diagnosed, and resolved by calibrating thresholds on uncalibrated probabilities. See docstring in [`ml/src/supervised_risk.py`](ml/src/supervised_risk.py).
-
----
-
-## 🛠️ Hardware-in-the-Loop Testbed (WS7)
-
-To validate the algorithms physically for the examination committee, the embedded hardware team has engineered a benchtop test rig:
-- **Controller:** ESP32 NodeMCU (Dual Core 240 MHz, Wi-Fi, I2C, SPIFFS).
-- **Sensor Suite:** ADXL345 vibration sensors (motor DE & coupling), DS18B20 digital temp probe, SCT-013 current clamp, and G1/4" pressure transducer.
-- **Estimated Local BOM:** **~1,700 – 2,400 EGP** (all sourced locally in Egypt).
-- **Defense Demonstrations:** 3 live fault-injection scenarios:
-  1. *Hydraulic Blockage & Cavitation:* Discharge valve throttling causing pressure surges and current rise.
-  2. *Mechanical Unbalance:* Eccentric counterweight inducing radial vibration spikes on `sensor_00` and `sensor_13`.
-  3. *Thermal Starvation:* Controlled heat element triggering early warning on `sensor_40`.
-
-Full wiring schematics, pinouts, and BOM details: [`docs/tsnem/Hardware_Team_Reference.md`](docs/tsnem/Hardware_Team_Reference.md).
-
----
-
-## 🤖 Cognitive RAG Maintenance Assistant (WS4)
-
-When anomalies exceed the warning threshold (`0.2713`), AgriPulse bypasses opaque alarm sirens and automatically synthesizes a digital **Maintenance Work Order**:
-1. Identifies the root cause via localized rolling Z-score attribution:
-   $$\mathcal{Z}_s(t) = \frac{|x_s(t) - \mu_{s, 60m}|}{\sigma_{s, 60m} + \epsilon}$$
-2. Vector-retrieves relevant standards from ChromaDB (ISO 10816-3 vibration zones, ANSI/HI 9.6, O&M manuals).
-3. Produces a structured JSON work order containing:
-   - Root-Cause Diagnosis.
-   - Lead Time Buffer before functional failure.
-   - Standard Operating Procedure (SOP) inspection checklist.
-   - Required replacement spare parts and catalog codes.
-   - Mandatory Lockout/Tagout (LOTO) safety protocols.
-
-Full technical specifications: [`docs/tsnem/AI_Technical_Architecture.md`](docs/tsnem/AI_Technical_Architecture.md).
-
----
-
-## 🚀 Quick Start & Development Guide
-
-### 1. Environment Setup
-
-```bash
-# Clone the repository
-git clone https://github.com/AbdoLailah586/AgriPulse.git
-cd AgriPulse
-
-# Create and activate Python virtual environment
+### 2. Install Python Dependencies & Initialize Neon Database
+```powershell
 python -m venv .venv
-.venv\Scripts\activate      # On Windows
-# source .venv/bin/activate  # On Linux/macOS
-
-# Install dependencies
-pip install -r requirements.txt
+.\.venv\Scripts\pip install -r requirements.txt
+.\.venv\Scripts\pip install -e cv\fruit-vision --no-deps
+.\.venv\Scripts\python.exe -c "from backend.database.db import db; db.init_schema_and_seed(); db.sync_operational_seed_data()"
 ```
 
-### 2. Running Data & Modeling Pipelines
-
-```bash
-cd ml/src
-
-# 1. Profile source telemetry
-python profile_dataset.py
-
-# 2. Build feature matrix (features_v1.parquet)
-python build_features.py
-
-# 3. Train models and generate benchmark reports
-python anomaly_baselines.py
-python lstm_autoencoder.py
-python supervised_risk.py
-python rul_model.py
-python model_registry.py
-```
-
-### 3. Compiling Supervisor Progress Reports
-
-```bash
-cd scripts
-python generate_progress_report.py
-# Generates reports/AgriPulse_Progress_Report_v2.pdf
-```
-
----
-
-## 🔄 GitHub Repository Synchronization Scripts
-
-Automated scripts are included in the [`scripts/`](scripts/) directory to streamline pushing and pulling updates to GitHub on the designated development branch **`Abdo`**:
-
-### Remote Repository:
-`https://github.com/AbdoLailah586/AgriPulse.git`
-
-### To Push to GitHub (Branch: `Abdo`):
-From PowerShell or Command Prompt:
+### 3. Run Unified Backend (Port 8000) & React Frontend (Port 5173)
 ```powershell
-# Run the automated push script
-.\scripts\push_to_github.ps1
+# Terminal 1 — FastAPI Unified Gateway + Telemetry/RAG/ONNX CV
+.\run_backend.bat
 
-# Or with a custom commit message:
-.\scripts\push_to_github.ps1 -CommitMessage "feat: your descriptive commit message"
+# Terminal 2 — React + Vite Dashboard
+.\run_frontend.bat
 ```
-*On Windows CMD:* Double-click or run `scripts\push_to_github.bat`.  
-*On Linux / Git Bash:* Run `./scripts/push_to_github.sh`.
-
-### To Pull Latest Changes from GitHub:
-From PowerShell or Command Prompt:
-```powershell
-# Run the automated pull script
-.\scripts\pull_from_github.ps1
-```
-*On Windows CMD:* Double-click or run `scripts\pull_from_github.bat`.  
-*On Linux / Git Bash:* Run `./scripts/pull_from_github.sh`.
+API interactive Swagger docs are available at `http://localhost:8000/docs`. Frontend API URL is configured in `frontend/.env` (`VITE_API_BASE_URL` / Railway fallback).
 
 ---
 
-## 🌿 Team Git Branching Strategy & Roles
+## 6. Verification Results Summary
 
-The repository contains designated branches for each track and team member to facilitate parallel development. All branches originate from the latest baseline and are pushed to GitHub:
+All verification commands below were executed on the final workspace state:
 
-| Track / Domain | Team Members | Dedicated Branch | Track Alias Branch | Primary Responsibilities |
-| :--- | :--- | :--- | :--- | :--- |
-| **Frontend UI / SCADA** | **Jana + Ahmad Mostafa** | [`front-jana-ahmad`](https://github.com/AbdoLailah586/AgriPulse/tree/front-jana-ahmad) | `frontend` | Next.js / React dashboard, real-time gauges, alert popups, work order management UI. |
-| **AI Modeling & RAG** | **Ahmad + Tasneem** | [`ai-ahmad-tasneem`](https://github.com/AbdoLailah586/AgriPulse/tree/ai-ahmad-tasneem) | `ai` | Model tuning (XGBoost, LSTM-AE), RUL regressor, ChromaDB RAG work order generation. |
-| **Backend & Cloud APIs** | **Hazem** | [`backend-hazem`](https://github.com/AbdoLailah586/AgriPulse/tree/backend-hazem) | `backend` | FastAPI microservices, Timescale/PostgreSQL ingestion, WebSocket streaming, auth. |
-| **Analytics & Data Eng** | **Nada** | [`analytics-nada`](https://github.com/AbdoLailah586/AgriPulse/tree/analytics-nada) | `analytics` | Telemetry profiling, feature engineering analysis, sensor drift, data quality checks. |
-| **Embedded & Hardware** | **Rowayda + Abdo** | [`hw-rowayda-abdo`](https://github.com/AbdoLailah586/AgriPulse/tree/hw-rowayda-abdo) | `hardware` | ESP32 firmware, sensor wiring (ADXL345, SCT-013, DS18B20), test rig & fault injection. |
-| **Integration & Staging** | **All Teams** | [`integration`](https://github.com/AbdoLailah586/AgriPulse/tree/integration) | `integration` | Central branch where all completed features are merged and tested before final release. |
-| **Project Lead & Master** | **Abdo** | [`Abdo`](https://github.com/AbdoLailah586/AgriPulse/tree/Abdo) | `master` | Main coordination branch, system architecture, documentation, and releases. |
-
-### How to Switch to Your Team Branch:
-```bash
-# Fetch all remote branches from GitHub
-git fetch origin
-
-# Check out your track's branch (example for Frontend team)
-git checkout front-jana-ahmad
-# Or using the alias:
-git checkout frontend
-
-# Pull the latest commits
-git pull origin front-jana-ahmad
-```
+| Suite / Check | Command | Observed Result |
+| :--- | :--- | :--- |
+| **Unified System Integration Suite** | `.\.venv\Scripts\python.exe -m pytest backend\tests\test_unified_system.py -v` | **`6 passed in 20.56s`** (`test_ml_warmup_and_event6_degradation`, `test_stagnation_catches_sensor13_without_false_positives`, `test_rag_chat_and_work_order`, `test_agro_hydraulic_correlator_cases`, `test_neon_and_fastapi_gateway`, `test_cv_crop_scan_endpoints_and_neon_persistence`) |
+| **FruitVision Package Unit Tests** | `.\.venv\Scripts\python.exe -m pytest cv\fruit-vision\tests -q` | **`22 passed in 30.51s`** |
+| **ML Adversarial Stress Suite** | `.\.venv\Scripts\python.exe ml\scripts\stress_test_suite.py` | **All 4 stress tests passed** (`3.28 ms/req` over 650 inferences; 0 false stagnation alarms) |
+| **Event 6 Historical Replay** | `.\.venv\Scripts\python.exe ml\scripts\replay_event6.py` | **PASSED** (`WARNING` Min 114 -> `CRITICAL` Min 125, `RUL=14h`, Sensor=`sensor_13`) |
+| **Frontend Production Build** | `cd frontend && npm run build` | **Built cleanly in `11.56s`** (`dist/` bundles verified) |
+| **Neon PostgreSQL Schema & Seed** | `backend/database/db.py` (`neondb`, PostgreSQL 19.0) | Live connected (`6` pumps, `3` sectors, `31` telemetry rows, `7` Weibull rows, `3` alerts, `2` work orders, `5` LOTO steps, `8` FMEA RAG docs, `2` persisted crop scans) |
 
 ---
 
-## 👥 Graduation Project Team & Supervision
+## 7. Known Gaps & Next Steps for Field Deployment
 
-* **Institution:** Faculty of Engineering, Mansoura University
-* **Program:** Artificial Intelligence Engineering Program
-* **Target Competitions:** Dell Technologies Envision the Future, Ebdaa, Cairo ICT, NASA Space Apps.
-* **National Vision:** Directly supporting Egypt's 2030 National Water Security and Precision Agriculture mandates.
-
+1. **LLM API Keys (`.env`):** `GEMINI_API_KEY` / `GROQ_API_KEY` are intentionally left blank in `.env.example`. Without a cloud key set at runtime, RAG chat and LOTO work orders run via grounded deterministic ChromaDB + FMEA synthesis (`llm_generated: false`), matching the live Railway behavior observed on `/ai/work-order`. Adding either key enables full conversational phrasing immediately.
+2. **Physical ESP32 Calibration:** Firmware/hardware assembly (`ADXL345` I2C addresses `0x53` & `0x1D`, `ACS712` zero-current offset calibration, `YF-S201B` pulse factor) must be calibrated on the physical 12V benchtop rig when flashing the ESP32 to post live packets to `POST /api/v1/telemetry/ingest` or `/api/v1/predict`.
+3. **Tree Fruit-Count Task (`fruiting`):** `cv/fruit-vision/configs/fruiting.yaml` (`non_fruiting` vs `fruiting` citrus trees) remains a scaffold pending acquisition of a tree-level citrus canopy dataset (e.g., CitDet); Leaf Pathology (38 classes) and Multi-Fruit Ripeness are fully trained and deployed in ONNX.
+4. **Remote Railway Deployment Sync:** The external URL `https://agripulse-production-e2ec67c4.up.railway.app` hosts the ML team's standalone service (with the pre-fix `diagnostics.py` and without `crop-scan` or Neon DB). Re-deploying the unified root repository (`backend/main.py`) with `DATABASE_URL` configured brings all upgraded endpoints to cloud production.

@@ -41,22 +41,23 @@ function RadarInvestigationModal({ alertId, onClose, onAlertUpdated }) {
         }
     };
 
-    const formatCurrency = (val) => {
+    const formatMetric = (val) => {
         const num = Number(val || 0);
-        return `${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} EGP`;
+        return `${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} mm/s`;
     };
+    const formatCurrency = formatMetric;
 
     const handleAskCopilot = () => {
         if (!data || !data.investigation) return;
         const inv = data.investigation;
-        const categoryName = inv.category?.name || 'Category';
+        const categoryName = inv.category?.name || 'Bearing Vibration';
         const pct = inv.summary?.percentageIncrease || 0;
         const diff = inv.summary?.difference || 0;
 
-        const promptText = `Please investigate my ${categoryName} spending surge. It increased by ${pct}% (+${formatCurrency(diff)}) this month (${inv.summary?.currentPeriod}) compared to last month (${inv.summary?.previousPeriod}). What patterns do you see and how can I optimize this budget?`;
+        const promptText = `Please investigate the ${categoryName} telemetry anomaly. It shifted by ${pct}% (+${formatMetric(diff)}) in (${inv.summary?.currentPeriod}) compared to baseline (${inv.summary?.previousPeriod}). What root causes and ISO 10816 actions apply?`;
 
         onClose();
-        navigate('/copilots', { state: { prefilledPrompt: promptText } });
+        navigate('/diagnostics', { state: { prefilledPrompt: promptText } });
     };
 
     if (!alertId) return null;
@@ -115,7 +116,7 @@ function RadarInvestigationModal({ alertId, onClose, onAlertUpdated }) {
                         <div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                 <h2 style={{ margin: 0, fontSize: '1.2rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                                    Financial Radar Investigation
+                                    AgriPulse Telemetry Investigation
                                 </h2>
                                 <span style={{
                                     display: 'inline-flex',

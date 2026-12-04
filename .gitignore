@@ -12,11 +12,21 @@ data/processed/
 # ML artifacts
 mlruns/
 *.pt
+*.pth
 *.pkl
+!ml/models/strict/pump_engine_strict.pkl
 *.joblib
 ml/reports/*.html
 
-# Vector store / RAG
+# Computer Vision large training datasets & scratch outputs (keep exported ONNX models!)
+cv/data/
+cv/fruit-vision/data/
+cv/fruit-vision/artifacts/
+fruit-vision (2)/
+fruit-vision (2).zip
+/HANDOVER.md
+
+# Vector store / RAG scratch
 rag/kb/chroma/
 
 # Node / frontend

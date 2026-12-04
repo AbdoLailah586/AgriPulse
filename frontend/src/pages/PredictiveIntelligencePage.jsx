@@ -74,17 +74,20 @@ const PredictiveIntelligencePage = () => {
         setPredictLoading(true);
         try {
             const metrics = selectedPump?.metrics || {};
+            const isCritical = selectedPump?.status === 'CRITICAL';
+            const isWarning = selectedPump?.status === 'WARNING';
             const res = await pumpService.predictPumpHealth({
-                pump_id: selectedPump?.id || 'PUMP_001',
-                sensor_00: metrics.vibrationRms ?? 1.82,
-                sensor_04: 2900.0,
-                sensor_05: metrics.motorCurrent ?? 18.2,
-                sensor_11: (metrics.motorCurrent ?? 18.2) * 0.99,
-                sensor_13: metrics.vibrationRms ? metrics.vibrationRms * 1.15 : 2.15,
-                sensor_28: metrics.flowRate ?? 185.0,
-                sensor_40: metrics.casingTemp ?? 48.6,
+                pump_id: selectedPump?.id || 'P-04',
+                mode: 'industrial',
+                sensor_00: metrics.vibrationRms ?? (isCritical ? 5.84 : isWarning ? 4.62 : 1.52),
+                sensor_04: isCritical ? 618.0 : 634.0,
+                sensor_05: isCritical ? 88.5 : isWarning ? 81.0 : 76.0,
+                sensor_11: isCritical ? 52.0 : 48.0,
+                sensor_13: isCritical ? 7.80 : isWarning ? 4.90 : 2.00,
+                sensor_28: isCritical ? 980.0 : isWarning ? 1020.0 : 1055.0,
+                sensor_40: metrics.casingTemp ?? (isCritical ? 79.2 : 55.0),
                 sensor_48: metrics.dischargePressure ?? 4.5
-            });
+            }, { hydrate: true });
             setPredictResult(res.data);
         } catch (err) {
             console.warn('Prediction call error:', err);
@@ -186,7 +189,7 @@ const PredictiveIntelligencePage = () => {
                 <Info size={16} className="text-[#173F35] flex-shrink-0 mt-0.5" />
                 <div className="leading-relaxed">
                     <strong className="text-[#173F35]">Data Integrity Notice:</strong> Measured telemetry values are benchmarked from continuous vibration transducers. 
-                    Remaining Useful Life (RUL) projections are calculated via two-parameter Weibull failure probability modeling (\(\beta=2.4, \eta=1,850h\)). 
+                    Remaining Useful Life (RUL) projections are calculated via two-parameter Weibull failure probability modeling (β = 2.4, η = 1,850h). 
                     Operational recommendations represent rule-based predictive engineering synthesis.
                 </div>
             </div>
@@ -413,7 +416,7 @@ const PredictiveIntelligencePage = () => {
                                 <BrainCircuit size={18} className="text-[#C7F36B]" />
                                 <div>
                                     <h3 className="text-xs font-extrabold tracking-wider text-[#C7F36B] uppercase">
-                                        Live Causal AI Engine (Railway Production Service)
+                                        Live Causal AI Engine (ExtraTrees + Weibull RUL)
                                     </h3>
                                     <div className="text-[0.68rem] text-[#A0ABA4] font-mono mt-0.5">
                                         Model: {aiConfig?.model_metadata?.model_architecture || 'ExtraTreesClassifier'} • Dual Thresholds: Warning ({aiConfig?.calibrated_thresholds?.warning_threshold ?? '0.3017'}) / Critical ({aiConfig?.calibrated_thresholds?.critical_threshold ?? '0.3691'})
@@ -431,7 +434,7 @@ const PredictiveIntelligencePage = () => {
                         </div>
 
                         {predictResult ? (
-                            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs font-mono">
+                            <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs font-mono">
                                 <div className="p-3 bg-[#0B231E] rounded border border-[#1C4B40]">
                                     <div className="text-[#A0ABA4] text-[0.65rem] uppercase">AI Classification</div>
                                     <div className={`text-base font-bold mt-1 ${
@@ -454,13 +457,19 @@ const PredictiveIntelligencePage = () => {
                                     </div>
                                 </div>
                                 <div className="p-3 bg-[#0B231E] rounded border border-[#1C4B40]">
+                                    <div className="text-[#A0ABA4] text-[0.65rem] uppercase">Weibull RUL</div>
+                                    <div className="text-base font-bold text-white mt-1">
+                                        {predictResult.rul_hours != null ? `${predictResult.rul_hours}h` : '--'}
+                                    </div>
+                                </div>
+                                <div className="p-3 bg-[#0B231E] rounded border border-[#1C4B40]">
                                     <div className="text-[#A0ABA4] text-[0.65rem] uppercase">Attributed Sensor</div>
                                     <div className="text-sm font-bold text-white mt-1">
                                         {predictResult.attributed_sensor || 'None (Nominal)'}
                                     </div>
                                 </div>
                                 {predictResult.attribution_summary && (
-                                    <div className="col-span-2 md:col-span-4 p-3 bg-[#0B231E] rounded border border-[#1C4B40] text-xs text-[#EFEFE7] leading-relaxed">
+                                    <div className="col-span-2 md:col-span-5 p-3 bg-[#0B231E] rounded border border-[#1C4B40] text-xs text-[#EFEFE7] leading-relaxed">
                                         <div className="text-[#C7F36B] font-bold mb-1">
                                             Root Cause Attribution: {predictResult.attribution_summary.hypothesis_title}
                                         </div>

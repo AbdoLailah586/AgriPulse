@@ -1,0 +1,27 @@
+task: fruiting
+classes: [non_fruiting, fruiting]          # index 0 = negative, 1 = positive
+data_dir: data/raw/fruiting      # <data_dir>/<class>/[<group>/]image.jpg
+output_dir: artifacts/fruiting
+seed: 42
+split: {train: 0.7, val: 0.15, test: 0.15}
+duplicate_distance: 2            # max dHash bit difference
+model: {arch: mobilenet_v3_small, pretrained: true}
+preprocess:
+  image_size: 224
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+train:
+  batch_size: 32
+  epochs: 20
+  freeze_epochs: 3               # train the head only first
+  lr: 0.0003
+  weight_decay: 0.01
+  patience: 5
+  num_workers: 2
+threshold:
+  target_precision: 0.90         # picked on the validation set
+  min_confidence: 0.60           # below this -> "uncertain"
+alert:
+  window: 5                      # last N frames
+  min_hits: 3                    # frames above threshold needed
+  cooldown_seconds: 30

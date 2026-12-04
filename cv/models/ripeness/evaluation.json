@@ -1,0 +1,18 @@
+{
+  "target_precision_met_on_val": true,
+  "test": {
+    "threshold": 0.2567399814724922,
+    "samples": 1706,
+    "accuracy": 0.9800703399765534,
+    "precision": 0.9768115942028985,
+    "recall": 0.990205680705191,
+    "f1": 0.9834630350194552,
+    "roc_auc": 0.9956039949384101,
+    "confusion_matrix": {
+      "tn": 661,
+      "fp": 24,
+      "fn": 10,
+      "tp": 1011
+    }
+  }
+}

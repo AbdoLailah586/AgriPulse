@@ -20,40 +20,43 @@ export const assistantService = {
     sendChatMessage: async ({ question, pumpId, context }) => {
         return withMockFallback(
             async () => {
-                // 1. Attempt live Railway AI microservice (/ai/chat)
+                // 1. Attempt Unified Local Gateway (/assistant/chat with ChromaDB + FMEA + Neon DB)
                 try {
-                    const response = await aiApiClient.post('/ai/chat', {
+                    const response = await apiClient.post(ENDPOINTS.ASSISTANT.CHAT, {
+                        question,
                         user_query: question,
-                        pump_id: pumpId || 'PUMP_001',
+                        pumpId: pumpId || 'P-04',
+                        pump_id: pumpId || 'P-04',
+                        context: context || {},
                         sensor_diagnostics: context || {}
                     });
                     if (response.data && (response.data.response || response.data.text)) {
-                        return {
-                            success: true,
-                            text: response.data.response || response.data.text,
-                            response: response.data.response || response.data.text,
-                            model: response.data.model || 'llama-3.3-70b-versatile',
-                            timestamp: response.data.timestamp || new Date().toISOString(),
-                            dataProvenance: `LIVE_RAILWAY_${response.data.model || 'LLM'}`
-                        };
+                        return response.data;
                     }
-                } catch (railwayErr) {
-                    console.warn('[assistantService] Railway /ai/chat call failed, trying standard API Gateway:', railwayErr?.message);
+                } catch (localErr) {
+                    console.warn('[assistantService] Local gateway /assistant/chat unreachable, trying Railway AI:', localErr?.message);
                 }
 
-                // 2. Fallback to API Gateway (/assistant/chat)
-                const fallbackResponse = await apiClient.post(ENDPOINTS.ASSISTANT.CHAT, {
-                    question,
-                    pumpId,
-                    context
+                // 2. Fallback to Railway AI microservice (/ai/chat)
+                const railwayRes = await aiApiClient.post('/ai/chat', {
+                    user_query: question,
+                    pump_id: pumpId || 'PUMP_001',
+                    sensor_diagnostics: context || {}
                 });
-                return fallbackResponse.data;
+                return {
+                    success: true,
+                    text: railwayRes.data.response || railwayRes.data.text,
+                    response: railwayRes.data.response || railwayRes.data.text,
+                    model: railwayRes.data.model || 'llama-3.3-70b-versatile',
+                    timestamp: railwayRes.data.timestamp || new Date().toISOString(),
+                    dataProvenance: `LIVE_RAILWAY_${railwayRes.data.model || 'LLM'}`
+                };
             },
             async () => {
                 return await mockAssistantHandler.sendChatMessage({ question, pumpId, context });
             },
             'sendChatMessage',
-            true // Force attempt real AI before mock
+            true
         );
     },
 

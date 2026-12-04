@@ -14,27 +14,40 @@ export const pumpService = {
     /**
      * Run real-time causal ML prediction against Railway ExtraTrees inference engine (/predict)
      */
-    predictPumpHealth: async (sensorReadings = {}) => {
+    predictPumpHealth: async (sensorReadings = {}, options = {}) => {
         return withMockFallback(
             async () => {
                 const payload = {
-                    pump_id: sensorReadings.pump_id || 'PUMP_001',
+                    pump_id: sensorReadings.pump_id || 'P-04',
                     timestamp: sensorReadings.timestamp || new Date().toISOString(),
                     mode: sensorReadings.mode || 'industrial',
                     sensor_00: Number(sensorReadings.sensor_00 ?? 1.82),
-                    sensor_04: Number(sensorReadings.sensor_04 ?? 2900.0),
-                    sensor_05: Number(sensorReadings.sensor_05 ?? 18.2),
-                    sensor_11: Number(sensorReadings.sensor_11 ?? 18.0),
+                    sensor_04: Number(sensorReadings.sensor_04 ?? 634.0),
+                    sensor_05: Number(sensorReadings.sensor_05 ?? 76.0),
+                    sensor_11: Number(sensorReadings.sensor_11 ?? 48.0),
                     sensor_13: Number(sensorReadings.sensor_13 ?? 2.15),
-                    sensor_28: Number(sensorReadings.sensor_28 ?? 185.0),
-                    sensor_40: Number(sensorReadings.sensor_40 ?? 48.6),
+                    sensor_28: Number(sensorReadings.sensor_28 ?? 1055.0),
+                    sensor_40: Number(sensorReadings.sensor_40 ?? 55.0),
                     sensor_48: sensorReadings.sensor_48 != null ? Number(sensorReadings.sensor_48) : 4.5
                 };
+                const hydrateParam = options.hydrate === false ? 'false' : 'true';
+                try {
+                    const localRes = await apiClient.post(`/predict?hydrate_if_cold=${hydrateParam}`, payload);
+                    return {
+                        success: true,
+                        data: localRes.data,
+                        isLiveModel: true,
+                        provider: 'LOCAL_UNIFIED_GATEWAY'
+                    };
+                } catch (localErr) {
+                    console.warn('[pumpService] Local /predict unreachable, falling back to Railway AI:', localErr?.message);
+                }
                 const response = await aiApiClient.post('/predict', payload);
                 return {
                     success: true,
                     data: response.data,
-                    isLiveModel: true
+                    isLiveModel: true,
+                    provider: 'RAILWAY_AI_SERVICE'
                 };
             },
             async () => {
@@ -69,12 +82,13 @@ export const pumpService = {
     getAIModelConfig: async () => {
         return withMockFallback(
             async () => {
-                const response = await aiApiClient.get('/config');
-                return {
-                    success: true,
-                    data: response.data,
-                    isLive: true
-                };
+                try {
+                    const localRes = await apiClient.get('/config');
+                    return { success: true, data: localRes.data, isLive: true };
+                } catch {
+                    const response = await aiApiClient.get('/config');
+                    return { success: true, data: response.data, isLive: true };
+                }
             },
             async () => {
                 return {

@@ -1,0 +1,22 @@
+{
+  "machine": "Windows-11-10.0.26300-SP0",
+  "cpu_count": 12,
+  "runs": 100,
+  "note": "RSS includes both runtimes; run on the target device for real numbers.",
+  "onnxruntime_cpu": {
+    "mean_ms": 11.649799000442727,
+    "p95_ms": 19.066490000113845,
+    "inference_fps": 85.83839085652869,
+    "peak_process_rss_mb": 667.602944,
+    "cpu_percent_of_machine": 25.251842660616934
+  },
+  "pytorch_cpu": {
+    "mean_ms": 18.56900799961295,
+    "p95_ms": 21.62720999767771,
+    "inference_fps": 53.8531729869923,
+    "peak_process_rss_mb": 674.955264,
+    "cpu_percent_of_machine": 19.700543924993674
+  },
+  "onnx_size_mb": 6.343147,
+  "checkpoint_size_mb": 6.198825
+}

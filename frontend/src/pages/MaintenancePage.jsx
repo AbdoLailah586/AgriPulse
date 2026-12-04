@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { 
     Wrench, Plus, CheckCircle2, AlertTriangle, 
     Clock, User, ShieldAlert, Check, X, Filter,
-    RefreshCw
+    RefreshCw, Sparkles
 } from 'lucide-react';
 import { WORK_ORDERS, SMART_PUMPS, DATA_PROVENANCE } from '../services/agriPulseData';
 import { workOrderService, pumpService } from '../services/api';
@@ -14,6 +14,7 @@ const MaintenancePage = () => {
     const [filterStatus, setFilterStatus] = useState('ALL');
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const [isGeneratingAI, setIsGeneratingAI] = useState(false);
 
     // Form state
     const [targetPumpId, setTargetPumpId] = useState('P-04');
@@ -93,6 +94,31 @@ const MaintenancePage = () => {
         }
     };
 
+    const handleGenerateAIWorkOrder = async () => {
+        setIsGeneratingAI(true);
+        setError(null);
+        try {
+            const res = await workOrderService.generateAIWorkOrder({ pumpId: targetPumpId });
+            const aiWo = res.data;
+            if (aiWo) {
+                await fetchOrders();
+            }
+        } catch (err) {
+            setError(err.userMessage || 'Could not generate AI work order');
+        } finally {
+            setIsGeneratingAI(false);
+        }
+    };
+
+    const handleMarkVerified = async (woId) => {
+        setWorkOrders(prev => prev.map(item => item.id === woId ? { ...item, status: 'VERIFIED' } : item));
+        try {
+            await workOrderService.updateWorkOrder(woId, { status: 'VERIFIED' });
+        } catch (err) {
+            console.warn('Could not sync status update:', err);
+        }
+    };
+
     return (
         <div className="max-w-7xl mx-auto space-y-6">
             {/* Header */}
@@ -114,13 +140,23 @@ const MaintenancePage = () => {
                     </p>
                 </div>
 
-                <button
-                    onClick={() => setShowCreateModal(true)}
-                    className="agri-btn agri-btn-lime text-xs"
-                >
-                    <Plus size={15} />
-                    <span>Create Work Order</span>
-                </button>
+                <div className="flex items-center gap-2">
+                    <button
+                        onClick={handleGenerateAIWorkOrder}
+                        disabled={isGeneratingAI}
+                        className="agri-btn agri-btn-primary text-xs disabled:opacity-50"
+                    >
+                        <Sparkles size={14} className={isGeneratingAI ? 'animate-spin' : ''} />
+                        <span>{isGeneratingAI ? 'Generating RAG Order...' : 'AI Draft Work Order (RAG)'}</span>
+                    </button>
+                    <button
+                        onClick={() => setShowCreateModal(true)}
+                        className="agri-btn agri-btn-lime text-xs"
+                    >
+                        <Plus size={15} />
+                        <span>Create Work Order</span>
+                    </button>
+                </div>
             </div>
 
             {/* Filter Tabs */}
@@ -227,11 +263,7 @@ const MaintenancePage = () => {
                                     Status: {wo.status}
                                 </span>
                                 <button
-                                    onClick={() => {
-                                        setWorkOrders(workOrders.map(item => 
-                                            item.id === wo.id ? { ...item, status: 'VERIFIED' } : item
-                                        ));
-                                    }}
+                                    onClick={() => handleMarkVerified(wo.id)}
                                     className="text-[0.7rem] font-bold text-[#173F35] hover:underline"
                                 >
                                     Mark Verified

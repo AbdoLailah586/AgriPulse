@@ -61,14 +61,22 @@ const AIDiagnosticsPage = () => {
     const [aiGatewayError, setAiGatewayError] = useState(null);
     const [isCopied, setIsCopied] = useState(false);
     const [aiOnline, setAiOnline] = useState(true);
+    const [ragDocs, setRagDocs] = useState(RAG_TECHNICAL_DOCUMENTS);
 
     const chatEndRef = useRef(null);
 
-    // Check Railway AI status on mount
+    // Check AI status & fetch live indexed RAG documents from Neon DB on mount
     useEffect(() => {
         pumpService.getAIServiceHealth()
             .then(res => setAiOnline(res.isLive !== false))
             .catch(() => setAiOnline(false));
+        assistantService.getTechnicalDocuments()
+            .then(res => {
+                if (Array.isArray(res?.data) && res.data.length > 0) {
+                    setRagDocs(res.data);
+                }
+            })
+            .catch(() => {});
     }, []);
 
     // Auto-scroll chat
@@ -381,7 +389,7 @@ const AIDiagnosticsPage = () => {
                             3. Retrieved OEM Manual References
                         </div>
                         <div className="space-y-2.5">
-                            {RAG_TECHNICAL_DOCUMENTS.map((doc) => (
+                            {ragDocs.map((doc) => (
                                 <div key={doc.id} className="p-3 rounded border border-[#E6E5DC] bg-white text-xs">
                                     <div className="flex items-start justify-between">
                                         <div className="font-bold text-[#173F35] text-[0.75rem]">{doc.title}</div>

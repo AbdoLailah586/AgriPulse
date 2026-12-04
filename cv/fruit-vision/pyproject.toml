@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fruitvision"
+version = "0.1.0"
+requires-python = ">=3.10"
+# Base install = edge device (inference only, no PyTorch).
+dependencies = ["numpy", "pillow", "pyyaml", "onnxruntime", "psutil"]
+
+[project.optional-dependencies]
+camera = ["opencv-python-headless"]
+train = ["torch", "torchvision", "onnx", "onnxscript", "scikit-learn", "kagglehub"]
+dev = ["pytest"]
+
+[project.scripts]
+fruitvision = "fruitvision.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

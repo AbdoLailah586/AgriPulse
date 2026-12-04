@@ -1,0 +1,208 @@
+"""
+AgriPulse Unified End-to-End Verification Suite.
+Covers ML Real-Time Engine, Stagnation Guard, RAG Assistant & Work Orders,
+Agro-Hydraulic CV Correlator, Neon PostgreSQL connectivity, and FastAPI Gateway endpoints.
+"""
+
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.database.db import db
+from backend.main import app
+from cv.correlator import correlate_vision_with_hydraulics
+from ml.src.realtime_engine import engine_registry
+from rag.rag_engine import ask_ai_assistant_with_meta, generate_work_order
+
+
+def test_ml_warmup_and_event6_degradation():
+    eng = engine_registry.get_or_create("PYTEST_EVENT6")
+    base = datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
+    for i in range(61):
+        res = eng.process_reading({
+            "pump_id": "PYTEST_EVENT6",
+            "timestamp": (base + timedelta(minutes=i)).isoformat(),
+            "sensor_00": 1.5 + 0.02 * (i % 3),
+            "sensor_04": 634.0,
+            "sensor_05": 76.0 + 0.1 * (i % 2),
+            "sensor_11": 48.0,
+            "sensor_13": 2.0 + 0.03 * (i % 4),
+            "sensor_28": 1055.0,
+            "sensor_40": 55.0,
+        })
+    assert res["buffer_ready"] is True
+    assert res["status"] == "NORMAL"
+    assert res["rul_hours"] >= 400
+
+
+def test_stagnation_catches_sensor13_without_false_positives():
+    eng = engine_registry.get_or_create("PYTEST_STAG")
+    base = datetime(2026, 1, 2, 10, 0, 0, tzinfo=timezone.utc)
+    for i in range(61):
+        eng.process_reading({
+            "pump_id": "PYTEST_STAG",
+            "timestamp": (base + timedelta(minutes=i)).isoformat(),
+            "sensor_00": 1.5 + 0.05 * (i % 3),
+            "sensor_04": 634.0,
+            "sensor_05": 76.0 + 0.2 * (i % 2),
+            "sensor_11": 48.0,
+            "sensor_13": 2.0 + 0.05 * (i % 2),
+            "sensor_28": 1055.0,
+            "sensor_40": 55.0,
+        })
+    res = eng.process_reading({
+        "pump_id": "PYTEST_STAG",
+        "timestamp": (base + timedelta(minutes=62)).isoformat(),
+        "sensor_00": 1.5,
+        "sensor_04": 634.0,
+        "sensor_05": 0.0,
+        "sensor_11": 48.0,
+        "sensor_13": 0.0,
+        "sensor_28": 1055.0,
+        "sensor_40": 55.0,
+    })
+    flagged = {a["sensor_id"] for a in (res.get("stagnation_alerts") or [])}
+    assert flagged == {"sensor_05", "sensor_13"}
+
+
+def test_rag_chat_and_work_order():
+    diag = {
+        "pump_id": "P-04",
+        "status": "CRITICAL",
+        "health_index_pct": 42.0,
+        "attributed_sensor": "sensor_13",
+        "attribution_summary": {
+            "fault_category": "MECHANICAL_COUPLING_ALIGNMENT",
+            "hypothesis_title": "Coupling Misalignment",
+            "fmea_reference_file": "fmea_coupling_misalignment_and_wear.md",
+            "recommended_primary_action": "Inspect coupling spider insert.",
+        },
+    }
+    chat = ask_ai_assistant_with_meta("What LOTO steps apply to P-04 coupling alignment?", diag)
+    assert len(chat["response"]) > 40
+    assert any("fmea_coupling_misalignment_and_wear.md" in s for s in chat["sources"])
+
+    wo = generate_work_order(diag)
+    assert wo["pump_id"] == "P-04"
+    assert len(wo["loto_safety_steps"]) >= 2
+    assert len(wo["inspection_checklist"]) >= 2
+
+
+def test_agro_hydraulic_correlator_cases():
+    # Case 2: Pump fault starvation
+    c_pump = correlate_vision_with_hydraulics(
+        {"task": "leaf", "primary_label": "Tomato___Early_blight"},
+        {"id": "P-04", "name": "Pump P-04", "status": "CRITICAL", "metrics": {"flowRate": 320, "dischargePressure": 3.5}},
+        {"soil_moisture_pct": 20.0, "air_humidity_pct": 45.0, "is_raining": False},
+    )
+    assert c_pump["correlation_category"] == "IRRIGATION_FAILURE_PUMP_FAULT"
+
+    # Case 3: Biotic fungal disease while pump healthy
+    c_pest = correlate_vision_with_hydraulics(
+        {"task": "leaf", "primary_label": "Tomato___Late_blight"},
+        {"id": "P-01", "name": "Pump P-01", "status": "HEALTHY", "metrics": {"flowRate": 480, "dischargePressure": 5.5}},
+        {"soil_moisture_pct": 58.0, "air_humidity_pct": 85.0, "is_raining": False},
+    )
+    assert c_pest["correlation_category"] == "BIOTIC_FUNGAL_OR_PEST_INFECTION"
+
+
+def test_neon_and_fastapi_gateway():
+    assert db.ping() is True
+    client = TestClient(app)
+
+    h = client.get("/health")
+    assert h.status_code == 200
+    assert h.json()["subsystems"]["neonPostgres"] == "connected"
+
+    p = client.get("/api/v1/pumps")
+    assert p.status_code == 200
+    assert p.json()["total"] >= 6
+
+    pred = client.post("/api/v1/predict?hydrate_if_cold=true", json={
+        "pump_id": "P-04",
+        "mode": "industrial",
+        "sensor_00": 5.84,
+        "sensor_04": 618.0,
+        "sensor_05": 88.5,
+        "sensor_11": 52.0,
+        "sensor_13": 7.80,
+        "sensor_28": 980.0,
+        "sensor_40": 79.2,
+    })
+    assert pred.status_code == 200
+    pdata = pred.json()
+    assert pdata["buffer_ready"] is True
+    assert pdata["rul_hours"] is not None
+
+    docs = client.get("/api/v1/assistant/documents")
+    assert docs.status_code == 200
+    assert len(docs.json()["data"]) >= 8
+
+    chat = client.post("/api/v1/assistant/chat", json={"question": "Diagnose cavitation on P-04", "pumpId": "P-04"})
+    assert chat.status_code == 200
+    assert len(chat.json()["response"]) > 40
+
+
+def test_cv_crop_scan_endpoints_and_neon_persistence():
+    import io
+    import pandas as pd
+    from PIL import Image
+
+    client = TestClient(app)
+    bench = client.get("/api/v1/crop-scan/benchmarks")
+    assert bench.status_code == 200
+    bdata = bench.json()["data"]
+    assert bdata["leaf_model_ready"] is True
+    assert bdata["ripeness_model_ready"] is True
+
+    # Real held-out PlantVillage leaf image
+    pv_test = ROOT / "cv" / "data" / "plantvillage_parquet" / "test-00000-of-00001.parquet"
+    if pv_test.is_file():
+        row = pd.read_parquet(pv_test).iloc[0]
+        raw_item = row["image"]
+        leaf_bytes = raw_item["bytes"] if isinstance(raw_item, dict) else raw_item
+    else:
+        buf = io.BytesIO()
+        Image.new("RGB", (224, 224), color=(50, 140, 45)).save(buf, format="JPEG")
+        leaf_bytes = buf.getvalue()
+
+    leaf_resp = client.post(
+        "/api/v1/crop-scan",
+        files={"file": ("leaf_sample.jpg", leaf_bytes, "image/jpeg")},
+        data={"task": "leaf", "pump_id": "P-04", "soil_moisture_pct": "24.0", "air_humidity_pct": "42.0"},
+    )
+    assert leaf_resp.status_code == 200
+    leaf_json = leaf_resp.json()
+    assert leaf_json["isLiveModel"] is True
+    assert len(leaf_json["sample"]["detections"]) >= 1
+    leaf_id = leaf_json["sample"]["id"]
+
+    # Real fruit ripeness image via legacy 'image' multipart key to verify backwards-compatibility
+    ripe_imgs = sorted((ROOT / "cv" / "fruit-vision" / "data" / "raw" / "ripeness" / "ripe").rglob("*.jpg"))
+    if ripe_imgs:
+        fruit_bytes = ripe_imgs[0].read_bytes()
+    else:
+        buf = io.BytesIO()
+        Image.new("RGB", (224, 224), color=(210, 60, 30)).save(buf, format="JPEG")
+        fruit_bytes = buf.getvalue()
+
+    ripe_resp = client.post(
+        "/api/v1/crop-scan",
+        files={"image": ("fruit_sample.jpg", fruit_bytes, "image/jpeg")},
+        data={"task": "ripeness", "pump_id": "P-01"},
+    )
+    assert ripe_resp.status_code == 200
+    ripe_json = ripe_resp.json()
+    assert ripe_json["isLiveModel"] is True
+    assert ripe_json["sample"]["task"] == "ripeness"
+
+    hist = client.get("/api/v1/crop-scan/history?limit=10")
+    assert hist.status_code == 200
+    ids = {row["id"] for row in hist.json()["data"]}
+    assert leaf_id in ids

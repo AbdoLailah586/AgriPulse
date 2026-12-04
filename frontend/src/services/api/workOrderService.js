@@ -17,17 +17,30 @@ export const workOrderService = {
     generateAIWorkOrder: async ({ pumpId, sensorDiagnostics } = {}) => {
         return withMockFallback(
             async () => {
-                const response = await aiApiClient.post('/ai/work-order', {
-                    pump_id: pumpId || 'PUMP_001',
+                const body = {
+                    pump_id: pumpId || 'P-04',
                     sensor_diagnostics: sensorDiagnostics || {
+                        pump_id: pumpId || 'P-04',
                         status: 'CRITICAL',
                         attributed_sensor: 'sensor_13',
-                        subsystem: 'Flexible Coupling Pedestal',
-                        deviation_z_score: 4.82,
-                        health_index_pct: 38.5,
-                        risk_score: 0.412
+                        health_index_pct: 42.0,
+                        risk_score: 0.412,
+                        attribution_summary: {
+                            attributed_sensor: 'sensor_13',
+                            fault_category: 'MECHANICAL_COUPLING_ALIGNMENT',
+                            hypothesis_title: 'Coupling Angular/Parallel Misalignment or Bearing Cavitation',
+                            fmea_reference_file: 'fmea_coupling_misalignment_and_wear.md',
+                            recommended_primary_action: 'Inspect coupling runout and suction strainer immediately.'
+                        }
                     }
-                });
+                };
+                try {
+                    const localRes = await apiClient.post('/ai/work-order', body);
+                    return { success: true, data: localRes.data, isLiveAI: true };
+                } catch (localErr) {
+                    console.warn('[workOrderService] Local /ai/work-order unreachable, trying Railway:', localErr?.message);
+                }
+                const response = await aiApiClient.post('/ai/work-order', body);
                 return {
                     success: true,
                     data: response.data,
