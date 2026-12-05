@@ -208,15 +208,15 @@ API interactive Swagger docs are available at `http://localhost:8000/docs`. Fron
 **Live Unified Cloud Gateway (Railway + Neon PostgreSQL):** `https://agripulse-production-b71c44e1.up.railway.app` (`/docs`)
 - Deployed via lightweight `Dockerfile` (`python:3.13-slim`, `requirements-cloud.txt` — CPU `onnxruntime` + `chromadb` ONNX + `scikit-learn` + `psycopg`), wired to Neon PostgreSQL (`DATABASE_URL`), **Gemini (`gemini-2.5-flash`)**, and **Groq (`openai/gpt-oss-120b`)**.
 - **Closed-Loop Cross-Subsystem Coupling:** `/api/v1/telemetry/ingest`, `/predict`, **Model 3 Hybrid Physics-Informed RUL (`/rul` & `/api/v1/pumps/{pump_id}/rul`)**, `/api/v1/crop-scan`, `/ai/chat`, `/ai/work-order`, Neon alerts/work orders, and `/api/v1/system/coupling` share one unified causal buffer, live ESP32 Track B environmental cache (`soil_moisture_pct`, `air_temp_c`, `air_humidity_pct`, `is_raining`), and cross-domain alerting loop.
-- Verified Live Cloud Endpoints: `/health` (`200 HEALTHY`, `version 3.0.0`, `neonPostgres: connected`, `cvLeafVisionONNX: ready`, `cvFruitRipenessONNX: ready`), `/api/v1/pumps` (`6` pumps), `/predict`, `/rul` (shared buffer + 5-subsystem breakdown + P10/P50/P90), `/ai/work-order` (`llm_generated: true`), `/ai/chat` (enriched with Model 3 RUL, ESP32 field telemetry, and latest CV scan), `/api/v1/crop-scan`, and `/api/v1/system/coupling`.
+- Verified Live Cloud Endpoints: `/health` (`200 HEALTHY`, `version 3.0.0`, `neonPostgres: connected`, `cvLeafVisionONNX: ready`, `cvFruitRipenessONNX: ready`), `/api/v1/pumps` (`6` pumps), `/predict`, `/rul` (A7madBe7iry Model 3 `machine_rul.py` integrated with shared buffer, fixed `sensor_13` stagnation, 6-subsystem breakdown, and P10/P50/P90), `/ai/work-order` (`llm_generated: true`), `/ai/chat` (enriched with Model 3 RUL, ESP32 field telemetry, and latest CV scan), `/api/v1/crop-scan`, and `/api/v1/system/coupling`.
 
 All verification commands below were executed on the final workspace state:
 
 | Suite / Check | Command | Observed Result |
 | :--- | :--- | :--- |
-| **Unified System Integration Suite** | `.\.venv\Scripts\python.exe -m pytest backend\tests\test_unified_system.py -v` | **`8 passed`** (ML warmup, `sensor_13` stagnation, live RAG chat & LOTO WO, Correlator, Neon + Gateway `/predict`, `LeafVision` & `FruitRipeness` ONNX scans, Model 3 `/rul` shared buffer & 5-subsystem breakdown, and full closed-loop Hardware -> ML -> CV -> Coupling verification) |
+| **Unified System Integration Suite** | `.\.venv\Scripts\python.exe -m pytest backend\tests\test_unified_system.py -v` | **`8 passed`** (ML warmup, `sensor_13` stagnation, live RAG chat & LOTO WO, Correlator, Neon + Gateway `/predict`, `LeafVision` & `FruitRipeness` ONNX scans, Model 3 `/rul` shared buffer & 6-subsystem breakdown, and full closed-loop Hardware -> ML -> CV -> Coupling verification) |
 | **FruitVision Package Unit Tests** | `.\.venv\Scripts\python.exe -m pytest cv\fruit-vision\tests -q` | **`22 passed in 30.51s`** |
-| **ML Adversarial Stress Suite** | `.\.venv\Scripts\python.exe ml\scripts\stress_test_suite.py` | **All 4 stress tests passed** (`2.07 ms/req` over 650 inferences; 0 false stagnation alarms) |
+| **ML Adversarial Stress Suite** | `.\.venv\Scripts\python.exe ml\scripts\stress_test_suite.py` | **All 4 stress tests passed** (`3.72 ms/req` over 650 inferences; 0 false stagnation alarms) |
 | **Event 6 Historical Replay** | `.\.venv\Scripts\python.exe ml\scripts\replay_event6.py` | **PASSED** (`WARNING` Min 114 -> `CRITICAL` Min 125, `RUL=14h`, Sensor=`sensor_13`) |
 | **Frontend Production Build** | `cd frontend && npm run build` | **Built cleanly in `10.61s`** with `VITE_AI_SERVICE_URL=https://agripulse-production-b71c44e1.up.railway.app` |
 

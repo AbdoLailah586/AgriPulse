@@ -54,6 +54,7 @@ from ml.src.ml_schemas import (
     WorkOrderRequest,
     WorkOrderResponse,
 )
+from ml.src.machine_rul import rul_registry
 from ml.src.realtime_engine import engine_registry
 from rag.rag_engine import (
     ask_ai_assistant_with_meta,
@@ -816,6 +817,12 @@ def update_work_order(wo_id: str, payload: Dict[str, Any]):
     updated = db.update_work_order(wo_id, payload)
     if not updated:
         raise HTTPException(status_code=404, detail="Work order not found")
+    if str(payload.get("status", "")).upper() in ("COMPLETED", "VERIFIED", "CLOSED"):
+        pid = updated.get("pumpId")
+        if pid and pid in rul_registry.models:
+            bottleneck = (engine_registry.engines.get(pid) and (engine_registry.engines[pid].last_hybrid_rul or {}).get("bottleneck_subsystem"))
+            if bottleneck:
+                rul_registry.models[pid].reset_subsystem_after_maintenance(bottleneck)
     return {"success": True, "message": "Work order updated", "data": updated}
 
 

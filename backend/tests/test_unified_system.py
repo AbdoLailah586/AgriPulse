@@ -233,7 +233,7 @@ def test_hybrid_rul_endpoint_and_shared_buffer():
     rj = rul.json()
     assert rj["buffer_ready"] is True
     assert rj["rul_p10_conservative_hours"] <= rj["rul_p50_median_hours"] <= rj["rul_p90_optimistic_hours"]
-    assert set(rj["subsystem_breakdown"].keys()) >= {"bearing_de", "coupling", "hydraulic_impeller", "motor_electrical", "thermal_lubrication"}
+    assert set(rj["subsystem_breakdown"].keys()) >= {"bearing_de", "thrust_bearing", "coupling", "impeller_hydraulics", "mechanical_seal", "motor_stator"}
     assert rj["bottleneck_subsystem"] in rj["subsystem_breakdown"]
 
     dash_rul = client.get("/api/v1/pumps/P-04/rul")
