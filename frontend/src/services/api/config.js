@@ -12,8 +12,10 @@ const env = (typeof import.meta !== 'undefined' && import.meta.env) ? import.met
 const envBaseUrl = env.VITE_API_BASE_URL || env.VITE_API_URL;
 export const API_BASE_URL = envBaseUrl || 'http://localhost:8000/api';
 
-// Railway Deployed Unified Gateway URL (Live Production)
-export const AI_API_BASE_URL = env.VITE_AI_SERVICE_URL || 'https://agripulse-production-b71c44e1.up.railway.app';
+// Railway / Unified Server Gateway URL (uses same-origin '' when VITE_SAME_ORIGIN='true')
+export const AI_API_BASE_URL = env.VITE_SAME_ORIGIN === 'true'
+    ? ''
+    : (env.VITE_AI_SERVICE_URL !== undefined ? env.VITE_AI_SERVICE_URL : 'https://agripulse-production-b71c44e1.up.railway.app');
 
 // Check if mock mode is explicitly forced or configured via env
 const envMockFlag = env.VITE_USE_MOCK_DATA;

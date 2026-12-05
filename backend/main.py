@@ -33,6 +33,8 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -400,7 +402,6 @@ def _persist_ml_alert_and_wo(pump_id: str, pred: Dict[str, Any]) -> None:
 api_router = APIRouter()
 
 
-@app.get("/")
 @app.get("/health")
 @api_router.get("/health")
 def health_check():
@@ -1127,6 +1128,35 @@ async def websocket_alerts(websocket: WebSocket):
         manager.disconnect_alerts(websocket)
     except Exception:
         manager.disconnect_alerts(websocket)
+
+
+FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist"
+SERVE_FRONTEND = os.getenv("SERVE_FRONTEND_DIST", "").strip().lower() in ("1", "true", "yes")
+
+if SERVE_FRONTEND and (FRONTEND_DIST_DIR / "index.html").is_file():
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    _API_PREFIXES = ("api", "ws", "docs", "redoc", "openapi.json", "predict", "rul", "ai", "health", "config")
+
+    @app.get("/")
+    def serve_spa_root():
+        return FileResponse(str(FRONTEND_DIST_DIR / "index.html"))
+
+    @app.get("/{full_path:path}")
+    def serve_spa_fallback(full_path: str):
+        first_seg = full_path.strip("/").split("/", 1)[0]
+        if first_seg in _API_PREFIXES:
+            raise HTTPException(status_code=404, detail="Endpoint not found")
+        candidate = FRONTEND_DIST_DIR / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(FRONTEND_DIST_DIR / "index.html"))
+else:
+    @app.get("/")
+    def root_health_alias():
+        return health_check()
 
 
 if __name__ == "__main__":
