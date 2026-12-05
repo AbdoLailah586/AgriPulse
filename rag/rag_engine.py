@@ -384,6 +384,20 @@ def _synthesize_grounded_fallback_answer(
         if press is not None:
             telemetry_parts.append(f"Pressure={press} bar")
         lines.append(f"- **Observed Telemetry**: {', '.join(telemetry_parts)}")
+    if diag.get("rul_hours") is not None:
+        lines.append(
+            f"- **Model 3 RUL Projection**: {diag['rul_hours']}h"
+            + (f" (Bottleneck: {diag['bottleneck_subsystem']})" if diag.get("bottleneck_subsystem") else "")
+        )
+    if diag.get("latest_crop_scan"):
+        cs = diag["latest_crop_scan"]
+        lines.append(f"- **Linked Crop Vision Scan**: {cs.get('diagnosis')} [{cs.get('correlation')}]")
+    if diag.get("field_environment"):
+        env = diag["field_environment"]
+        lines.append(
+            f"- **ESP32 Field Environment**: Soil={env.get('soil_moisture_pct')}%, "
+            f"Air={env.get('air_temp_c')}°C / RH={env.get('air_humidity_pct')}%, Raining={env.get('is_raining')}"
+        )
 
     lines.append(f"- **Grounded Knowledge Sources**: {', '.join(f'`{s}`' for s in sources)}")
     lines.append("")

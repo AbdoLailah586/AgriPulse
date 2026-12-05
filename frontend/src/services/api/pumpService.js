@@ -12,7 +12,8 @@ import { mockPumpHandler } from '../../mocks/mockHandlers';
 
 export const pumpService = {
     /**
-     * Run real-time causal ML prediction against Railway ExtraTrees inference engine (/predict)
+     * Run real-time causal ML prediction against Railway / Local Unified ExtraTrees inference engine (/predict)
+     * plus live Model 3 Hybrid Physics-Informed RUL (/rul) enrichment when available.
      */
     predictPumpHealth: async (sensorReadings = {}, options = {}) => {
         return withMockFallback(
@@ -42,7 +43,7 @@ export const pumpService = {
                 } catch (localErr) {
                     console.warn('[pumpService] Local /predict unreachable, falling back to Railway AI:', localErr?.message);
                 }
-                const response = await aiApiClient.post('/predict', payload);
+                const response = await aiApiClient.post(`/predict?hydrate_if_cold=${hydrateParam}`, payload);
                 return {
                     success: true,
                     data: response.data,
@@ -172,13 +173,54 @@ export const pumpService = {
     },
 
     /**
+     * Run Model 3 Hybrid Physics-Informed RUL endpoint (POST /rul)
+     */
+    predictPumpRul: async (sensorReadings = {}, options = {}) => {
+        return withMockFallback(
+            async () => {
+                const payload = {
+                    pump_id: sensorReadings.pump_id || 'P-04',
+                    timestamp: sensorReadings.timestamp || new Date().toISOString(),
+                    mode: sensorReadings.mode || 'industrial',
+                    sensor_00: Number(sensorReadings.sensor_00 ?? 1.82),
+                    sensor_04: Number(sensorReadings.sensor_04 ?? 634.0),
+                    sensor_05: Number(sensorReadings.sensor_05 ?? 76.0),
+                    sensor_11: Number(sensorReadings.sensor_11 ?? 48.0),
+                    sensor_13: Number(sensorReadings.sensor_13 ?? 2.15),
+                    sensor_28: Number(sensorReadings.sensor_28 ?? 1055.0),
+                    sensor_40: Number(sensorReadings.sensor_40 ?? 55.0),
+                    sensor_48: sensorReadings.sensor_48 != null ? Number(sensorReadings.sensor_48) : 4.5
+                };
+                const dailyHours = Number(options.dailyHours ?? 8.0);
+                const hydrateParam = options.hydrate === false ? 'false' : 'true';
+                const query = `daily_hours=${dailyHours}&hydrate_if_cold=${hydrateParam}`;
+                try {
+                    const localRes = await apiClient.post(`${ENDPOINTS.PUMPS.PREDICT_RUL}?${query}`, payload);
+                    return { success: true, data: localRes.data, isLiveModel: true, provider: 'LOCAL_UNIFIED_GATEWAY' };
+                } catch (_err) {
+                    const response = await aiApiClient.post(`${ENDPOINTS.PUMPS.PREDICT_RUL}?${query}`, payload);
+                    return { success: true, data: response.data, isLiveModel: true, provider: 'RAILWAY_AI_SERVICE' };
+                }
+            },
+            async () => await mockPumpHandler.getPumpRul(sensorReadings.pump_id || 'P-04'),
+            'predictPumpRul',
+            true
+        );
+    },
+
+    /**
      * Fetch Remaining Useful Life (RUL) Weibull projection curve
      */
     getPumpRul: async (id) => {
         return withMockFallback(
             async () => {
-                const response = await apiClient.get(ENDPOINTS.PUMPS.RUL(id));
-                return response.data;
+                try {
+                    const response = await apiClient.get(ENDPOINTS.PUMPS.RUL(id));
+                    return response.data;
+                } catch (_err) {
+                    const railwayRes = await aiApiClient.get(`/api/v1${ENDPOINTS.PUMPS.RUL(id)}`);
+                    return railwayRes.data;
+                }
             },
             async () => {
                 return await mockPumpHandler.getPumpRul(id);

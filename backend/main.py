@@ -49,6 +49,7 @@ from ml.src.ml_schemas import (
     AIChatRequest,
     AIChatResponse,
     PredictionOutput,
+    RULPredictionOutput,
     SensorReadingInput,
     WorkOrderRequest,
     WorkOrderResponse,
@@ -154,6 +155,11 @@ class TelemetryReadings(BaseModel):
     sensor_28: float = Field(..., description="Discharge Flow Rate / Stage 2 Speed")
     sensor_40: float = Field(..., description="Motor DE Bearing Housing Temp (°C)")
     sensor_48: Optional[float] = Field(None, description="Discharge Header Pressure (bar)")
+    # Track B ESP32 Field Environmental Sensors (shared with CV Agro-Hydraulic Correlator)
+    soil_moisture_pct: Optional[float] = Field(None, description="Capacitive Soil Moisture v1.2 (%)")
+    air_temp_c: Optional[float] = Field(None, description="DHT22 Air Temperature (°C)")
+    air_humidity_pct: Optional[float] = Field(None, description="DHT22 Relative Humidity (%)")
+    is_raining: Optional[bool] = Field(None, description="Raindrop Module State")
 
 
 class TelemetryIngestPayload(BaseModel):
@@ -221,6 +227,74 @@ FALLBACK_SETTINGS = {
     "alertEmail": "t.mansour@agripulse.ai",
     "webhookUrl": "https://scada.agripulse.internal/hooks/anomaly",
 }
+
+# Shared latest Track B field environmental readings (ESP32 Soil / DHT22 / Raindrop)
+_latest_field_env: Dict[str, Dict[str, Any]] = {}
+
+
+def _record_field_env_if_present(pump_id: str, data: Dict[str, Any]) -> None:
+    env = {}
+    for key in ("soil_moisture_pct", "air_temp_c", "air_humidity_pct", "is_raining"):
+        if data.get(key) is not None:
+            env[key] = data[key]
+    if env:
+        env["recorded_at"] = datetime.now(timezone.utc).isoformat()
+        env["pump_id"] = pump_id
+        _latest_field_env[pump_id] = {**_latest_field_env.get(pump_id, {}), **env}
+        _latest_field_env["__default__"] = {**_latest_field_env.get("__default__", {}), **env}
+
+
+def _get_latest_field_env(pump_id: str) -> Dict[str, Any]:
+    if pump_id in _latest_field_env:
+        return dict(_latest_field_env[pump_id])
+    if "__default__" in _latest_field_env:
+        return dict(_latest_field_env["__default__"])
+    return {}
+
+
+def _enrich_diagnostics_cross_domain(pump_id: str, diag: Dict[str, Any]) -> Dict[str, Any]:
+    """Enriches ML/RAG diagnostic payload with Model 3 RUL, ESP32 field sensors, and latest CV scan."""
+    enriched = dict(diag)
+    enriched.setdefault("pump_id", pump_id)
+
+    # 1. Enrich from live Engine / Model 3 RUL
+    engine = engine_registry.engines.get(pump_id)
+    if engine is not None and engine.buffer:
+        rul_data = engine.compute_hybrid_rul(daily_hours=8.0)
+        enriched.setdefault("rul_hours", rul_data["rul_hours"])
+        enriched.setdefault("rul_p10_conservative_hours", rul_data["rul_p10_conservative_hours"])
+        enriched.setdefault("bottleneck_subsystem", rul_data["bottleneck_subsystem_name"])
+        enriched.setdefault("maintenance_urgency", rul_data["maintenance_urgency"])
+
+    # 2. Enrich from Neon DB pumps + latest CV crop scan
+    if db.is_configured:
+        try:
+            pumps = db.get_pumps()
+            match = next((p for p in pumps if p["id"] == pump_id), None)
+            if match:
+                enriched.setdefault("metrics", match["metrics"])
+                enriched.setdefault("status", match["status"])
+                enriched.setdefault("failureMode", match["failureMode"])
+                enriched.setdefault("rul_hours", match.get("rulHours"))
+            scans = db.get_crop_scan_history(limit=5)
+            pump_scan = next((s for s in scans if s.get("pumpId") == pump_id), scans[0] if scans else None)
+            if pump_scan:
+                enriched["latest_crop_scan"] = {
+                    "id": pump_scan.get("id"),
+                    "diagnosis": pump_scan.get("primaryDiagnosis"),
+                    "severity": pump_scan.get("severity"),
+                    "correlation": (pump_scan.get("details") or {}).get("correlationCategory"),
+                    "action": (pump_scan.get("details") or {}).get("action"),
+                }
+        except Exception:
+            pass
+
+    # 3. Enrich from latest ESP32 environmental sensors
+    env = _get_latest_field_env(pump_id)
+    if env:
+        enriched["field_environment"] = env
+
+    return enriched
 
 
 def _safe_get_pumps(sector_id=None, status_filter=None, search=None) -> List[Dict[str, Any]]:
@@ -369,6 +443,7 @@ def predict_pump_health(
     hydrate_if_cold: bool = Query(default=False, description="Auto-hydrate causal buffer if cold-started"),
 ):
     reading = _normalize_reading_dict(payload)
+    _record_field_env_if_present(payload.pump_id, reading)
     if hydrate_if_cold:
         _hydrate_engine_if_needed(payload.pump_id, reading, auto_hydrate=True)
 
@@ -386,9 +461,48 @@ def predict_pump_health(
     return result
 
 
+@app.post("/rul", response_model=RULPredictionOutput, tags=["RUL"])
+@api_router.post("/rul", response_model=RULPredictionOutput, tags=["RUL"])
+def predict_hybrid_rul(
+    payload: SensorReadingInput,
+    daily_hours: float = Query(default=8.0, ge=0.5, le=24.0, description="Operating hours per calendar day"),
+    hydrate_if_cold: bool = Query(default=False, description="Auto-hydrate shared causal buffer if cold-started"),
+):
+    """
+    Model 3 — Hybrid Physics-Informed Remaining Useful Life (RUL).
+    Shares the exact 61-min causal buffer with /predict and /telemetry/ingest, computes
+    per-subsystem Weibull degradation acceleration (bearing, coupling, hydraulic, motor, thermal),
+    P10/P50/P90 bounds, bottleneck subsystem, and persists results to Neon PostgreSQL.
+    """
+    reading = _normalize_reading_dict(payload)
+    _record_field_env_if_present(payload.pump_id, reading)
+    if hydrate_if_cold:
+        _hydrate_engine_if_needed(payload.pump_id, reading, auto_hydrate=True)
+
+    engine = engine_registry.get_or_create(payload.pump_id)
+    rul_out = engine.compute_hybrid_rul(reading=reading, daily_hours=daily_hours)
+    pred = engine.last_prediction
+
+    try:
+        if db.is_configured and pred is not None:
+            merged_pred = dict(pred)
+            merged_pred["rul_hours"] = max(1, int(round(rul_out["rul_hours"])))
+            merged_pred["rul_window"] = (
+                f"{int(round(rul_out['rul_p10_conservative_hours']))}h – "
+                f"{int(round(rul_out['rul_p90_optimistic_hours']))}h (P10–P90)"
+            )
+            db.record_telemetry_and_prediction(payload.pump_id, reading, merged_pred)
+            if pred["status"] in ("WARNING", "CRITICAL") and pred["persistence_active_mins"] in (5, 8):
+                _persist_ml_alert_and_wo(payload.pump_id, pred)
+    except Exception as e:
+        logger.warning(f"Neon persistence skipped during /rul: {e}")
+
+    return rul_out
+
+
 @api_router.post("/telemetry/ingest", status_code=status.HTTP_201_CREATED)
 async def ingest_telemetry(payload: TelemetryIngestPayload):
-    """Ingests ESP32 telemetry packet, runs ML + Persistence engine, saves to Neon DB, and broadcasts via WS."""
+    """Ingests ESP32 telemetry packet (Track A + Track B), runs ML + Model 3 RUL, saves to Neon DB, and broadcasts via WS."""
     reading = {
         "pump_id": payload.pump_id,
         "timestamp": payload.timestamp or datetime.now(timezone.utc),
@@ -401,13 +515,25 @@ async def ingest_telemetry(payload: TelemetryIngestPayload):
         "sensor_28": payload.readings.sensor_28,
         "sensor_40": payload.readings.sensor_40,
         "sensor_48": payload.readings.sensor_48,
+        "soil_moisture_pct": payload.readings.soil_moisture_pct,
+        "air_temp_c": payload.readings.air_temp_c,
+        "air_humidity_pct": payload.readings.air_humidity_pct,
+        "is_raining": payload.readings.is_raining,
     }
+    _record_field_env_if_present(payload.pump_id, reading)
     engine = engine_registry.get_or_create(payload.pump_id)
     pred = engine.process_reading(reading)
+    rul_out = engine.compute_hybrid_rul(reading=None, daily_hours=8.0)
 
     try:
         if db.is_configured:
-            db.record_telemetry_and_prediction(payload.pump_id, reading, pred)
+            merged_pred = dict(pred)
+            merged_pred["rul_hours"] = max(1, int(round(rul_out["rul_hours"])))
+            merged_pred["rul_window"] = (
+                f"{int(round(rul_out['rul_p10_conservative_hours']))}h – "
+                f"{int(round(rul_out['rul_p90_optimistic_hours']))}h (P10–P90)"
+            )
+            db.record_telemetry_and_prediction(payload.pump_id, reading, merged_pred)
             if pred["status"] in ("WARNING", "CRITICAL") and pred["persistence_active_mins"] in (5, 8):
                 _persist_ml_alert_and_wo(payload.pump_id, pred)
     except Exception as e:
@@ -420,6 +546,7 @@ async def ingest_telemetry(payload: TelemetryIngestPayload):
         "timestamp": reading["timestamp"].isoformat(),
         "readings": payload.readings.model_dump(),
         "prediction": pred,
+        "rul": rul_out,
         "severity": severity,
     })
 
@@ -438,8 +565,9 @@ async def ingest_telemetry(payload: TelemetryIngestPayload):
 
     return {
         "success": True,
-        "message": "Telemetry packet ingested, scored by ML engine, and saved to Neon DB.",
+        "message": "Telemetry packet ingested, scored by ML + Model 3 RUL engine, and saved to Neon DB.",
         "data": pred,
+        "rul": rul_out,
     }
 
 
@@ -553,23 +681,72 @@ def get_pump_telemetry(pump_id: str):
 
 
 @api_router.get("/pumps/{pump_id}/rul")
-def get_pump_rul(pump_id: str):
+def get_pump_rul(
+    pump_id: str,
+    daily_hours: float = Query(default=8.0, ge=0.5, le=24.0),
+):
     pumps = _safe_get_pumps()
     pump = next((p for p in pumps if p["id"] == pump_id), None)
     if not pump:
         raise HTTPException(status_code=404, detail="Pump not found")
+
+    engine = engine_registry.get_or_create(pump_id)
+    if not engine.buffer:
+        metrics = pump.get("metrics") or {}
+        seed_reading = {
+            "pump_id": pump_id,
+            "timestamp": datetime.now(timezone.utc),
+            "mode": "industrial",
+            "sensor_00": float(metrics.get("vibrationRms", 1.82)),
+            "sensor_04": float(metrics.get("rpm", 634.0)),
+            "sensor_05": float(metrics.get("currentAmps", 76.0)),
+            "sensor_11": float(metrics.get("currentAmps", 48.0)),
+            "sensor_13": float(metrics.get("vibrationRms", 2.15)) * 1.15,
+            "sensor_28": float(metrics.get("flowRate", 1055.0)),
+            "sensor_40": float(metrics.get("bearingTemp", 55.0)),
+            "sensor_48": float(metrics.get("dischargePressure", 4.5)),
+        }
+        _hydrate_engine_if_needed(pump_id, seed_reading, auto_hydrate=True)
+        engine.process_reading(seed_reading)
+
+    hybrid = engine.compute_hybrid_rul(reading=None, daily_hours=daily_hours)
+    rul_h = hybrid["rul_hours"]
+    health = float(pump.get("healthScore", hybrid["health_index_pct"]))
+    p10 = hybrid["rul_p10_conservative_hours"]
+    p90 = hybrid["rul_p90_optimistic_hours"]
+
     return {
         "success": True,
         "data": {
             "pumpId": pump_id,
-            "rulHours": pump["rulHours"],
-            "rulWindow": pump["rulWindow"],
-            "failureMode": pump["failureMode"],
-            "urgency": "Immediate (0h – 12h)" if pump["rulHours"] < 50 else "Planned (48h – 72h)",
+            "rulHours": int(round(rul_h)),
+            "rulWindow": f"{int(round(p10))}h – {int(round(p90))}h (P10–P90)",
+            "failureMode": hybrid["active_fault_hypothesis"],
+            "urgency": (
+                "Immediate (0h – 12h)"
+                if rul_h < 50
+                else ("Priority (12h – 168h)" if rul_h < 200 else "Planned (> 168h)")
+            ),
+            "rulDays": hybrid["rul_days"],
+            "rulCalendarYears": hybrid["rul_calendar_years"],
+            "dailyDutyHours": hybrid["daily_duty_hours"],
+            "rulP10ConservativeHours": p10,
+            "rulP50MedianHours": hybrid["rul_p50_median_hours"],
+            "rulP90OptimisticHours": p90,
+            "remainingLifePct": hybrid["remaining_life_pct"],
+            "overallWearAccelerationFactor": hybrid["overall_wear_acceleration_factor"],
+            "confidenceScore": hybrid["confidence_score"],
+            "bottleneckSubsystem": hybrid["bottleneck_subsystem"],
+            "bottleneckSubsystemName": hybrid["bottleneck_subsystem_name"],
+            "maintenanceUrgency": hybrid["maintenance_urgency"],
+            "recommendedAction": hybrid["recommended_action"],
+            "fmeaReference": hybrid["fmea_reference"],
+            "subsystemBreakdown": hybrid["subsystem_breakdown"],
             "decayCurve": [
                 {"hoursOperating": 0, "health": 100, "projectedDecay": 100, "thresholdWarning": 70, "thresholdTrip": 40},
-                {"hoursOperating": pump["rulHours"], "health": pump["healthScore"], "projectedDecay": pump["healthScore"], "thresholdWarning": 70, "thresholdTrip": 40},
-                {"hoursOperating": pump["rulHours"] + 12, "health": None, "projectedDecay": max(pump["healthScore"] - 15, 20), "thresholdWarning": 70, "thresholdTrip": 40},
+                {"hoursOperating": int(round(p10)), "health": round(health, 1), "projectedDecay": round(health, 1), "thresholdWarning": 70, "thresholdTrip": 40},
+                {"hoursOperating": int(round(rul_h)), "health": None, "projectedDecay": round(max(health - 15, 25), 1), "thresholdWarning": 70, "thresholdTrip": 40},
+                {"hoursOperating": int(round(p90)), "health": None, "projectedDecay": round(max(health - 30, 15), 1), "thresholdWarning": 70, "thresholdTrip": 40},
             ],
         },
     }
@@ -660,19 +837,7 @@ def assistant_chat(req: AssistantGatewayChatRequest):
 
     diag = dict(req.sensor_diagnostics or req.context or {})
     pump_id = req.pump_id or req.pumpId or diag.get("pump_id") or "P-04"
-    diag.setdefault("pump_id", pump_id)
-
-    # Enrich with latest DB pump telemetry if caller didn't pass full diagnostics
-    if "metrics" not in diag and db.is_configured:
-        try:
-            pumps = db.get_pumps()
-            match = next((p for p in pumps if p["id"] == pump_id), None)
-            if match:
-                diag["metrics"] = match["metrics"]
-                diag.setdefault("status", match["status"])
-                diag.setdefault("failureMode", match["failureMode"])
-        except Exception:
-            pass
+    diag = _enrich_diagnostics_cross_domain(pump_id, diag)
 
     res = ask_ai_assistant_with_meta(user_query=query, sensor_diagnostics=diag)
     return {
@@ -690,9 +855,9 @@ def assistant_chat(req: AssistantGatewayChatRequest):
 @app.post("/ai/work-order", response_model=WorkOrderResponse, tags=["Work Orders"])
 @api_router.post("/ai/work-order", response_model=WorkOrderResponse, tags=["Work Orders"])
 def ai_generate_work_order(payload: WorkOrderRequest, persist: bool = Query(default=True)):
-    diag = dict(payload.sensor_diagnostics or {})
-    if payload.pump_id:
-        diag.setdefault("pump_id", payload.pump_id)
+    raw_diag = dict(payload.sensor_diagnostics or {})
+    pump_id = payload.pump_id or raw_diag.get("pump_id") or "P-04"
+    diag = _enrich_diagnostics_cross_domain(pump_id, raw_diag)
     wo = generate_work_order(diag)
     if persist and db.is_configured:
         try:
@@ -745,16 +910,30 @@ async def crop_scan(
 
     pumps = _safe_get_pumps()
     pump = next((p for p in pumps if p["id"] == pump_id), pumps[0] if pumps else None)
+
+    # Pull latest live hardware Track B readings when multipart form omits them
+    cached_env = _get_latest_field_env(pump_id)
+    merged_env = {
+        "soil_moisture_pct": soil_moisture_pct if soil_moisture_pct is not None else cached_env.get("soil_moisture_pct"),
+        "air_temp_c": air_temp_c if air_temp_c is not None else cached_env.get("air_temp_c"),
+        "air_humidity_pct": air_humidity_pct if air_humidity_pct is not None else cached_env.get("air_humidity_pct"),
+        "is_raining": is_raining if is_raining is not None else cached_env.get("is_raining"),
+    }
+    _record_field_env_if_present(pump_id, merged_env)
+
     corr = correlate_vision_with_hydraulics(
         vision_result=vision_out,
         pump_snapshot=pump,
-        field_sensors={
-            "soil_moisture_pct": soil_moisture_pct,
-            "air_temp_c": air_temp_c,
-            "air_humidity_pct": air_humidity_pct,
-            "is_raining": is_raining,
-        },
+        field_sensors=merged_env,
     )
+
+    # Attach live Model 3 RUL for the linked pump
+    linked_rul = None
+    eng = engine_registry.engines.get(pump_id)
+    if eng and eng.buffer:
+        linked_rul = eng.compute_hybrid_rul(daily_hours=8.0)["rul_hours"]
+    elif pump:
+        linked_rul = pump.get("rulHours")
 
     sample = {
         "id": f"scan-{int(time.time() * 1000)}",
@@ -768,22 +947,111 @@ async def crop_scan(
         "correlationCategory": corr["correlation_category"],
         "action": corr["action"],
         "linkedPump": corr["linked_pump"],
+        "linkedPumpRulHours": linked_rul,
+        "usedHardwareSensors": {k: v for k, v in merged_env.items() if v is not None},
         "waterStressScore": corr["water_stress_score"],
         "isLiveModel": vision_out["model_loaded"],
     }
 
+    cross_actions = {"alertCreated": False, "workOrderCreated": False, "websocketNotified": False}
     if db.is_configured:
         try:
             db.save_crop_scan(sample)
         except Exception as e:
             logger.warning(f"Failed saving crop scan to Neon: {e}")
 
+        try:
+            cat = corr["correlation_category"]
+            if cat == "IRRIGATION_FAILURE_PUMP_FAULT":
+                sev = "CRITICAL" if (pump and pump.get("status") == "CRITICAL") else "WARNING"
+                db.create_alert(
+                    pump_id=pump_id,
+                    severity=sev,
+                    title=f"CV + Hydraulic Correlation: Crop Water Starvation ({pump_id})",
+                    description=corr["hydraulic_correlation"],
+                    value=float(corr["water_stress_score"]),
+                    limit=0.75,
+                    unit="stress",
+                )
+                cross_actions["alertCreated"] = True
+                if sev == "CRITICAL":
+                    enriched_diag = _enrich_diagnostics_cross_domain(
+                        pump_id,
+                        {"pump_id": pump_id, "status": "CRITICAL", "cv_correlation": corr},
+                    )
+                    wo = generate_work_order(enriched_diag)
+                    db.create_work_order({
+                        "id": wo["work_order_id"],
+                        "pumpId": pump_id,
+                        "title": f"CV-Linked Pump Intervention — {wo['failure_diagnosis'][:130]}",
+                        "description": f"{corr['action']} | {wo['standards_reference']}",
+                        "priority": "P1_CRITICAL",
+                        "status": "SCHEDULED",
+                        "estimatedDowntimeHours": wo["estimated_downtime_hours"],
+                        "lotoSteps": wo["loto_safety_steps"],
+                        "safetyRequirements": " | ".join(wo["loto_safety_steps"][:2]),
+                    })
+                    cross_actions["workOrderCreated"] = True
+                await manager.broadcast_alert({
+                    "type": "CROSS_DOMAIN_CV_PUMP_ALERT",
+                    "pumpId": pump_id,
+                    "severity": sev,
+                    "correlationCategory": cat,
+                    "message": corr["action"],
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+                cross_actions["websocketNotified"] = True
+            elif cat in ("BIOTIC_FUNGAL_OR_PEST_INFECTION", "NATURAL_RAIN_SATURATION"):
+                db.create_alert(
+                    pump_id=pump_id,
+                    severity="WARNING",
+                    title=f"CV Field Advisory ({cat.replace('_', ' ').title()})",
+                    description=corr["action"],
+                    value=float(corr["water_stress_score"]),
+                    limit=0.5,
+                    unit="stress",
+                )
+                cross_actions["alertCreated"] = True
+        except Exception as e:
+            logger.warning(f"Cross-domain CV alert/WO linkage skipped: {e}")
+
     return {
         "success": True,
         "sample": sample,
+        "crossDomainActions": cross_actions,
         "modelAttribution": vision_out["model_attribution"],
         "inferenceLatencyMs": vision_out["inference_latency_ms"],
         "isLiveModel": vision_out["model_loaded"],
+    }
+
+
+@api_router.get("/system/coupling")
+def get_system_coupling(pump_id: str = Query(default="P-04")):
+    """Returns live cross-subsystem coupling state linking Hardware, ML, Model 3 RUL, CV, and RAG."""
+    pumps = _safe_get_pumps()
+    pump = next((p for p in pumps if p["id"] == pump_id), None)
+    engine = engine_registry.engines.get(pump_id)
+    scans = db.get_crop_scan_history(limit=5) if db.is_configured else []
+    pump_scan = next((s for s in scans if s.get("pumpId") == pump_id), scans[0] if scans else None)
+    orders = db.get_work_orders(pump_id=pump_id) if db.is_configured else []
+    alerts = db.get_alerts(status_filter="ACTIVE", limit=10) if db.is_configured else {"data": []}
+    return {
+        "success": True,
+        "pump_id": pump_id,
+        "coupling_graph": {
+            "ml_and_rul_shared_buffer": {
+                "buffer_samples": len(engine.buffer) if engine else 0,
+                "buffer_ready": bool(engine and len(engine.buffer) >= 61),
+                "latest_rul": engine.compute_hybrid_rul(daily_hours=8.0) if (engine and engine.buffer) else None,
+            },
+            "hardware_field_environment": _get_latest_field_env(pump_id),
+            "pump_db_snapshot": pump,
+            "latest_cv_crop_scan": pump_scan,
+            "active_alerts_for_pump": [a for a in alerts.get("data", []) if a.get("pumpId") == pump_id],
+            "work_orders_for_pump": orders[:3],
+            "rag_ready": True,
+            "llm_keys_configured": bool(get_gemini_api_key() or get_groq_api_key()),
+        },
     }
 
 

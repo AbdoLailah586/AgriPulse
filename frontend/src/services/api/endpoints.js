@@ -23,7 +23,8 @@ export const ENDPOINTS = {
         DETAIL: (id) => `/pumps/${id}`,
         TELEMETRY: (id) => `/pumps/${id}/telemetry`,
         RUL: (id) => `/pumps/${id}/rul`,
-        CONTROL: (id) => `/pumps/${id}/control`
+        CONTROL: (id) => `/pumps/${id}/control`,
+        PREDICT_RUL: '/rul'
     },
     ALERTS: {
         LIST: '/alerts',

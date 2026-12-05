@@ -206,3 +206,85 @@ def test_cv_crop_scan_endpoints_and_neon_persistence():
     assert hist.status_code == 200
     ids = {row["id"] for row in hist.json()["data"]}
     assert leaf_id in ids
+
+
+def test_hybrid_rul_endpoint_and_shared_buffer():
+    client = TestClient(app)
+    base = datetime(2026, 12, 5, 1, 0, 0, tzinfo=timezone.utc)
+    # Hydrate P-04 via /predict and then query /rul WITHOUT re-sending 61 warmup packets
+    pred = client.post("/predict?hydrate_if_cold=true", json={
+        "pump_id": "P-04",
+        "timestamp": base.isoformat(),
+        "mode": "industrial",
+        "sensor_00": 5.84, "sensor_04": 618.0, "sensor_05": 88.5,
+        "sensor_11": 52.0, "sensor_13": 7.80, "sensor_28": 980.0, "sensor_40": 79.2,
+    })
+    assert pred.status_code == 200
+    assert pred.json()["buffer_ready"] is True
+
+    rul = client.post("/rul?daily_hours=8", json={
+        "pump_id": "P-04",
+        "timestamp": (base + timedelta(minutes=1)).isoformat(),
+        "mode": "industrial",
+        "sensor_00": 5.95, "sensor_04": 618.0, "sensor_05": 88.8,
+        "sensor_11": 52.2, "sensor_13": 7.95, "sensor_28": 975.0, "sensor_40": 80.1,
+    })
+    assert rul.status_code == 200
+    rj = rul.json()
+    assert rj["buffer_ready"] is True
+    assert rj["rul_p10_conservative_hours"] <= rj["rul_p50_median_hours"] <= rj["rul_p90_optimistic_hours"]
+    assert set(rj["subsystem_breakdown"].keys()) >= {"bearing_de", "coupling", "hydraulic_impeller", "motor_electrical", "thermal_lubrication"}
+    assert rj["bottleneck_subsystem"] in rj["subsystem_breakdown"]
+
+    dash_rul = client.get("/api/v1/pumps/P-04/rul")
+    assert dash_rul.status_code == 200
+    assert "subsystemBreakdown" in dash_rul.json()["data"]
+    assert len(dash_rul.json()["data"]["decayCurve"]) >= 3
+
+
+def test_end_to_end_cross_subsystem_coupling():
+    import io
+    import pandas as pd
+    from PIL import Image
+
+    client = TestClient(app)
+    # 1. Hardware ESP32 sends Track A + Track B telemetry packet to /telemetry/ingest
+    ing = client.post("/api/v1/telemetry/ingest", json={
+        "pump_id": "P-04",
+        "mode": "industrial",
+        "readings": {
+            "sensor_00": 6.20, "sensor_04": 615.0, "sensor_05": 89.0,
+            "sensor_11": 52.5, "sensor_13": 8.10, "sensor_28": 360.0, "sensor_40": 81.0,
+            "soil_moisture_pct": 18.5, "air_temp_c": 37.2, "air_humidity_pct": 33.0, "is_raining": False,
+        },
+    })
+    assert ing.status_code == 201
+    assert "rul" in ing.json()
+
+    # 2. CV crop scan WITHOUT explicit soil/humidity fields -> must auto-pull ESP32 Track B readings
+    pv_test = ROOT / "cv" / "data" / "plantvillage_parquet" / "test-00000-of-00001.parquet"
+    if pv_test.is_file():
+        raw_item = pd.read_parquet(pv_test).iloc[0]["image"]
+        leaf_bytes = raw_item["bytes"] if isinstance(raw_item, dict) else raw_item
+    else:
+        buf = io.BytesIO()
+        Image.new("RGB", (224, 224), color=(110, 95, 45)).save(buf, format="JPEG")
+        leaf_bytes = buf.getvalue()
+
+    cs = client.post(
+        "/api/v1/crop-scan",
+        files={"file": ("leaf_coupled.jpg", leaf_bytes, "image/jpeg")},
+        data={"task": "leaf", "pump_id": "P-04"},
+    )
+    assert cs.status_code == 200
+    cj = cs.json()
+    assert cj["sample"]["usedHardwareSensors"]["soil_moisture_pct"] == 18.5
+    assert cj["sample"]["linkedPumpRulHours"] is not None
+
+    # 3. Verify /system/coupling links ML + RUL + Hardware + CV + Alerts + RAG
+    coup = client.get("/api/v1/system/coupling?pump_id=P-04")
+    assert coup.status_code == 200
+    graph = coup.json()["coupling_graph"]
+    assert graph["hardware_field_environment"]["soil_moisture_pct"] == 18.5
+    assert graph["ml_and_rul_shared_buffer"]["latest_rul"] is not None
+    assert graph["latest_cv_crop_scan"] is not None

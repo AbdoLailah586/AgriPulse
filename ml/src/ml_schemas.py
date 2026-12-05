@@ -62,6 +62,12 @@ class PredictionOutput(BaseModel):
     smooth_risk_score: float
     rul_hours: Optional[int] = None
     rul_window: Optional[str] = None
+    rul_days: Optional[float] = None
+    rul_p10_conservative_hours: Optional[float] = None
+    rul_p50_median_hours: Optional[float] = None
+    rul_p90_optimistic_hours: Optional[float] = None
+    bottleneck_subsystem: Optional[str] = None
+    maintenance_urgency: Optional[str] = None
     model_used: bool
     buffer_ready: bool
     buffer_fill_pct: float
@@ -72,6 +78,46 @@ class PredictionOutput(BaseModel):
     ranked_anomalies: Optional[List[RankedAttributionItem]] = None
     stagnation_alerts: Optional[List[Dict[str, Any]]] = None
     current_readings: Optional[Dict[str, float]] = None
+
+
+class SubsystemRULDetail(BaseModel):
+    name: str
+    design_life_hours: float
+    effective_age_hours: float
+    remaining_life_hours: float
+    remaining_life_pct: float
+    stress_acceleration_factor: float
+    fmea_reference: str
+
+
+class RULPredictionOutput(BaseModel):
+    pump_id: str
+    timestamp: Optional[datetime] = None
+    mode: str
+    buffer_ready: bool
+    buffer_samples: int
+    total_monitored_hours: float
+    estimation_basis: str
+    rul_hours: float
+    rul_days: float
+    rul_calendar_years: float
+    daily_duty_hours: float
+    rul_minutes: float
+    rul_p10_conservative_hours: float
+    rul_p50_median_hours: float
+    rul_p90_optimistic_hours: float
+    health_index_pct: float
+    remaining_life_pct: float
+    overall_wear_acceleration_factor: float
+    confidence_score: float
+    bottleneck_subsystem: str
+    bottleneck_subsystem_name: str
+    active_fault_code: str
+    active_fault_hypothesis: str
+    maintenance_urgency: str
+    recommended_action: str
+    fmea_reference: str
+    subsystem_breakdown: Dict[str, SubsystemRULDetail]
 
 
 class AIChatRequest(BaseModel):
