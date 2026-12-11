@@ -159,11 +159,14 @@ void ensureWiFiConnected(bool initialBoot = false) {
   }
   lastWifiAttemptMs = now;
 
-  Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
+  WiFi.disconnect(false);
+  delay(80);
+
+  Serial.printf("[WiFi] Connecting to \"%s\"", WIFI_SSID);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-  unsigned long timeoutMs = initialBoot ? 8000UL : 5000UL;
+  unsigned long timeoutMs = initialBoot ? 9000UL : 6000UL;
   unsigned long startAttempt = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < timeoutMs) {
     delay(350);
@@ -174,7 +177,18 @@ void ensureWiFiConnected(bool initialBoot = false) {
     Serial.print("[WiFi] Connected! IP: ");
     Serial.println(WiFi.localIP());
   } else {
-    Serial.println("[WiFi] Hotspot offline — waiting silently (retry in 20s).");
+    Serial.printf("[WiFi] Could not connect to \"%s\" (status=%d). Scanning 2.4GHz networks...\n",
+                  WIFI_SSID, (int)WiFi.status());
+    int n = WiFi.scanNetworks();
+    if (n <= 0) {
+      Serial.println("[WiFi] Scan found 0 2.4GHz networks (ESP32 does NOT support 5GHz!).");
+    } else {
+      for (int i = 0; i < min(n, 8); i++) {
+        Serial.printf("   [%d] \"%s\" (RSSI %d dBm, ch %d)\n",
+                      i + 1, WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i));
+      }
+    }
+    WiFi.scanDelete();
   }
 }
 
