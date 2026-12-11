@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
     LayoutDashboard,
@@ -13,134 +13,91 @@ import {
     Lock,
     LogOut,
     ChevronLeft,
-    ChevronRight
+    ChevronRight,
+    Shield,
 } from 'lucide-react';
 import AgriPulseBrandMark from './AgriPulseBrandMark';
-import { authService } from '../services/api';
+import { authService, pumpService } from '../services/api';
+import { useSiteConfig } from '../context/SiteConfigContext';
 import LanguageSwitcher from './LanguageSwitcher';
 import { useTranslation } from 'react-i18next';
 import './Sidebar.css';
 
 const TELEMETRY_NAV_ITEMS = [
-    {
-        id: 'overview',
-        key: 'overview',
-        label: 'Overview',
-        path: '/',
-        icon: LayoutDashboard,
-        badge: null
-    },
-    {
-        id: 'operations',
-        key: 'operations',
-        label: 'Live Operations',
-        path: '/operations',
-        icon: Activity,
-        badge: '18'
-    },
-    {
-        id: 'predictive',
-        key: 'predictive',
-        label: 'Predictive Intelligence',
-        path: '/predictive',
-        icon: BrainCircuit,
-        badge: 'RUL',
-        isAlert: true
-    },
-    {
-        id: 'diagnostics',
-        key: 'diagnostics',
-        label: 'AI Diagnostics',
-        path: '/diagnostics',
-        icon: Sparkles,
-        badge: 'RAG'
-    },
-    {
-        id: 'field-vision',
-        key: 'fieldVision',
-        label: 'Field Vision',
-        path: '/field-vision',
-        icon: ScanEye,
-        badge: 'YOLO'
-    }
+    { id: 'overview', key: 'overview', label: 'Overview', path: '/', icon: LayoutDashboard, badge: null },
+    { id: 'operations', key: 'operations', label: 'Live Operations', path: '/operations', icon: Activity, badge: 'LIVE' },
+    { id: 'predictive', key: 'predictive', label: 'Predictive Intelligence', path: '/predictive', icon: BrainCircuit, badge: 'RUL', isAlert: true },
+    { id: 'diagnostics', key: 'diagnostics', label: 'AI Diagnostics', path: '/diagnostics', icon: Sparkles, badge: 'RAG' },
+    { id: 'field-vision', key: 'fieldVision', label: 'Field Vision', path: '/field-vision', icon: ScanEye, badge: 'CV' },
 ];
 
 const WORKFLOW_NAV_ITEMS = [
-    {
-        id: 'assets',
-        key: 'assets',
-        label: 'Pump Assets',
-        path: '/assets',
-        icon: Layers,
-        badge: null
-    },
-    {
-        id: 'maintenance',
-        key: 'maintenance',
-        label: 'Maintenance',
-        path: '/maintenance',
-        icon: Wrench,
-        badge: 'P1',
-        isAlert: true
-    },
-    {
-        id: 'analytics',
-        key: 'analytics',
-        label: 'Analytics',
-        path: '/analytics',
-        icon: BarChart3,
-        badge: null
-    },
-    {
-        id: 'settings',
-        key: 'settings',
-        label: 'Settings',
-        path: '/settings',
-        icon: Settings,
-        badge: null
-    },
-    {
-        id: 'login',
-        key: 'login',
-        label: 'Login Screen',
-        path: '/login',
-        icon: Lock,
-        badge: null
-    }
+    { id: 'assets', key: 'assets', label: 'Pump Assets', path: '/assets', icon: Layers, badge: null },
+    { id: 'maintenance', key: 'maintenance', label: 'Maintenance', path: '/maintenance', icon: Wrench, badge: null },
+    { id: 'analytics', key: 'analytics', label: 'Analytics', path: '/analytics', icon: BarChart3, badge: null },
+    { id: 'settings', key: 'settings', label: 'Settings', path: '/settings', icon: Settings, badge: null },
 ];
 
 const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
     const navigate = useNavigate();
     const location = useLocation();
     const { t } = useTranslation();
+    const { customizations, navItems } = useSiteConfig();
 
-    // User data from session or default demo engineer
-    const [userData] = useState(() => {
-        const userStr = localStorage.getItem('user');
-        if (userStr) {
-            try {
-                const user = JSON.parse(userStr);
-                return {
-                    name: user.displayName || user.name || 'Tariq Mansour',
-                    role: user.role || 'Lead Irrigation Engineer'
-                };
-            } catch (error) {}
-        }
-        return {
-            name: 'Tariq Mansour',
-            role: 'Lead Irrigation Engineer'
-        };
-    });
+    const user = authService.getCurrentUser();
+    const isUserAdmin = authService.isAdmin(user);
+    const [pumpCount, setPumpCount] = useState(0);
 
-    const handleLogout = () => {
-        authService.logout();
-        navigate('/login');
+    useEffect(() => {
+        pumpService.getPumps().then((res) => {
+            if (Array.isArray(res?.data)) {
+                setPumpCount(res.data.length);
+            }
+        }).catch(() => {});
+    }, [location.pathname]);
+
+    const applyNavConfig = (items) => {
+        if (!Array.isArray(navItems) || navItems.length === 0) return items;
+        return items
+            .map((item) => {
+                const match = navItems.find((n) => n.routePath === item.path);
+                if (match && match.isVisible === false) return null;
+                return match ? { ...item, label: match.titleEn || item.label } : item;
+            })
+            .filter(Boolean);
     };
 
+    const telemetryItems = applyNavConfig(
+        TELEMETRY_NAV_ITEMS.map((item) =>
+            item.id === 'operations' ? { ...item, badge: pumpCount > 0 ? String(pumpCount) : '0' } : item
+        )
+    );
+
+    const workflowBase = [...WORKFLOW_NAV_ITEMS];
+    if (isUserAdmin) {
+        workflowBase.push({
+            id: 'admin',
+            key: 'admin',
+            label: 'Admin Dashboard',
+            path: '/admin',
+            icon: Shield,
+            badge: 'ADMIN',
+            isAlert: true,
+        });
+    } else if (!user) {
+        workflowBase.push({
+            id: 'login',
+            key: 'login',
+            label: 'Sign In',
+            path: '/login',
+            icon: Lock,
+            badge: null,
+        });
+    }
+    const workflowItems = applyNavConfig(workflowBase);
+
     const isActive = (path) => {
-        if (path === '/') {
-            return location.pathname === '/' || location.pathname === '/overview';
-        }
+        if (path === '/') return location.pathname === '/' || location.pathname === '/overview';
         if (path === '/operations' && location.pathname.startsWith('/transactions')) return true;
         if (path === '/diagnostics' && (location.pathname.startsWith('/copilot') || location.pathname.startsWith('/copilots'))) return true;
         if (path === '/maintenance' && location.pathname.startsWith('/budgets-goals')) return true;
@@ -174,9 +131,7 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
                             <span className="agri-nav-label-container">
                                 <span className="agri-nav-label">{localizedLabel}</span>
                                 {item.badge && (
-                                    <span className={`agri-nav-badge ${
-                                        item.isAlert ? 'badge-alert' : ''
-                                    }`}>
+                                    <span className={`agri-nav-badge ${item.isAlert ? 'badge-alert' : ''}`}>
                                         {item.badge}
                                     </span>
                                 )}
@@ -192,47 +147,43 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
 
     return (
         <aside className={`agri-sidebar ${isCollapsed ? 'collapsed' : ''}`}>
-            {/* Top Brand Header */}
             <div className="agri-sidebar-header">
-                <div 
-                    className="cursor-pointer flex items-center gap-2.5"
-                    onClick={() => navigate('/')}
-                >
-                    <AgriPulseBrandMark 
-                        size={30} 
-                        showText={!isCollapsed} 
-                        textVariant="dark" 
-                        subtitle="Living Intelligence" 
+                <div className="cursor-pointer flex items-center gap-2.5" onClick={() => navigate('/')}>
+                    <AgriPulseBrandMark
+                        size={30}
+                        showText={!isCollapsed}
+                        textVariant="dark"
+                        subtitle={customizations?.siteTagline || 'Living Intelligence'}
                     />
                 </div>
                 <button
                     type="button"
                     onClick={onToggleCollapse}
                     className="agri-sidebar-collapse-btn"
-                    title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                    title={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
                 >
                     {isCollapsed ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
                 </button>
             </div>
 
-            {/* Navigation links */}
             <nav className="agri-sidebar-nav">
-                {renderNavSection(TELEMETRY_NAV_ITEMS, 'telemetrySection', 'Telemetry & AI')}
+                {renderNavSection(telemetryItems, 'telemetrySection', 'Telemetry & AI')}
                 <div className="my-1 border-t border-[#E6E5DC]/50" />
-                {renderNavSection(WORKFLOW_NAV_ITEMS, 'assetsSection', 'Assets & Workflows')}
+                {renderNavSection(workflowItems, 'assetsSection', 'Assets & Workflows')}
             </nav>
 
-            {/* Footer with user plate and quick actions */}
             <div className="agri-sidebar-footer">
                 {!isCollapsed && (
                     <div className="agri-user-plate">
                         <div className="agri-user-avatar">
-                            {userData.name.charAt(0)}
+                            {user ? (user.displayName || user.email || 'U').charAt(0).toUpperCase() : 'G'}
                         </div>
                         <div className="agri-user-info min-w-0">
-                            <div className="agri-user-name truncate">{userData.name}</div>
+                            <div className="agri-user-name truncate">
+                                {user ? user.displayName || user.email : 'Guest Observer'}
+                            </div>
                             <div className="agri-user-role truncate">
-                                {t('agriPulse.topbar.leadEngineer', userData.role)}
+                                {user ? user.role : 'Read-Only Telemetry'}
                             </div>
                         </div>
                     </div>
@@ -245,15 +196,27 @@ const Sidebar = ({ isCollapsed, onToggleCollapse }) => {
                 )}
 
                 <div className={`agri-footer-controls ${isCollapsed ? 'collapsed' : ''}`}>
-                    <button
-                        type="button"
-                        onClick={handleLogout}
-                        className="agri-footer-btn text-[#D94C45] hover:bg-[#FDECEC]"
-                        title={t('agriPulse.nav.signOut', 'Sign Out')}
-                    >
-                        <LogOut size={16} />
-                        {!isCollapsed && <span>{t('agriPulse.nav.signOut', 'Sign Out')}</span>}
-                    </button>
+                    {user ? (
+                        <button
+                            type="button"
+                            onClick={() => authService.logout()}
+                            className="agri-footer-btn text-[#D94C45] hover:bg-[#FDECEC]"
+                            title={t('agriPulse.nav.signOut', 'Sign Out')}
+                        >
+                            <LogOut size={16} />
+                            {!isCollapsed && <span>{t('agriPulse.nav.signOut', 'Sign Out')}</span>}
+                        </button>
+                    ) : (
+                        <button
+                            type="button"
+                            onClick={() => navigate('/login')}
+                            className="agri-footer-btn text-[#173F35] hover:bg-[#DCE7D8]"
+                            title="Sign In"
+                        >
+                            <Lock size={16} />
+                            {!isCollapsed && <span>Sign In / Register</span>}
+                        </button>
+                    )}
                 </div>
             </div>
         </aside>

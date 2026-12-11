@@ -1,97 +1,84 @@
 /**
- * AgriPulse Authentication API Service
- * 
- * Handles engineer session management, JWT tokens, and user profile state.
- * Works seamlessly in Demo Mode when no backend is running.
+ * AgriPulse Real Neon PostgreSQL Authentication & RBAC Service
  */
 
 import apiClient from './apiClient';
 import { ENDPOINTS } from './endpoints';
-import { withMockFallback } from './config';
-import { mockAuthHandler } from '../../mocks/mockHandlers';
+
+const ADMIN_ROLES = new Set(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'ADMIN']);
 
 export const authService = {
-    /**
-     * Sign in with engineer email and password
-     */
     login: async (email, password) => {
-        return withMockFallback(
-            async () => {
-                const response = await apiClient.post(ENDPOINTS.AUTH.LOGIN, { email, password });
-                if (response.data.token) {
-                    localStorage.setItem('token', response.data.token);
-                    localStorage.setItem('user', JSON.stringify(response.data.user));
-                }
-                return response.data;
-            },
-            async () => {
-                return await mockAuthHandler.login(email, password);
-            },
-            'login'
-        );
+        const response = await apiClient.post(ENDPOINTS.AUTH.LOGIN, { email, password });
+        if (response.data?.token) {
+            localStorage.setItem('token', response.data.token);
+            localStorage.setItem('user', JSON.stringify(response.data.user));
+        }
+        return response.data;
     },
 
-    /**
-     * Register a new engineer account
-     */
     register: async (name, email, password) => {
-        return withMockFallback(
-            async () => {
-                const response = await apiClient.post(ENDPOINTS.AUTH.REGISTER, { name, email, password });
-                if (response.data.token) {
-                    localStorage.setItem('token', response.data.token);
-                    localStorage.setItem('user', JSON.stringify(response.data.user));
-                }
-                return response.data;
-            },
-            async () => {
-                return await mockAuthHandler.register(name, email, password);
-            },
-            'register'
-        );
+        const response = await apiClient.post(ENDPOINTS.AUTH.REGISTER, { name, email, password });
+        if (response.data?.token) {
+            localStorage.setItem('token', response.data.token);
+            localStorage.setItem('user', JSON.stringify(response.data.user));
+        }
+        return response.data;
     },
 
-    /**
-     * Clear session and return to login
-     */
+    refreshProfile: async () => {
+        const token = localStorage.getItem('token');
+        if (!token) return null;
+        try {
+            const response = await apiClient.get(ENDPOINTS.AUTH.PROFILE);
+            if (response.data?.user) {
+                localStorage.setItem('user', JSON.stringify(response.data.user));
+                return response.data.user;
+            }
+        } catch (err) {
+            if (err.response?.status === 401 || err.response?.status === 403) {
+                localStorage.removeItem('token');
+                localStorage.removeItem('user');
+            }
+        }
+        return null;
+    },
+
     logout: () => {
         try {
-            apiClient.post(ENDPOINTS.AUTH.LOGOUT).catch(() => {});
+            localStorage.removeItem('token');
+            localStorage.removeItem('user');
         } catch (e) {}
-        mockAuthHandler.logout();
         if (typeof window !== 'undefined') {
             window.location.href = '/login';
         }
     },
 
-    /**
-     * Get active logged in user profile
-     */
     getCurrentUser: () => {
-        return mockAuthHandler.getCurrentUser();
+        try {
+            const token = localStorage.getItem('token');
+            const raw = localStorage.getItem('user');
+            if (!token || !raw) return null;
+            return JSON.parse(raw);
+        } catch (e) {
+            return null;
+        }
     },
 
-    /**
-     * Update current user profile
-     */
+    isAdmin: (user = null) => {
+        const u = user || authService.getCurrentUser();
+        if (!u) return false;
+        const role = String(u.role || '').toUpperCase();
+        return ADMIN_ROLES.has(role) || Boolean(u.permissions?.canAccessAdmin);
+    },
+
     updateProfile: async (profileData) => {
-        return withMockFallback(
-            async () => {
-                const response = await apiClient.put(ENDPOINTS.AUTH.PROFILE, profileData);
-                if (response.data?.user) {
-                    localStorage.setItem('user', JSON.stringify(response.data.user));
-                }
-                return response.data;
-            },
-            async () => {
-                const current = mockAuthHandler.getCurrentUser();
-                const updated = { ...current, ...profileData };
-                localStorage.setItem('user', JSON.stringify(updated));
-                return { success: true, user: updated };
-            },
-            'updateProfile'
-        );
-    }
+        const response = await apiClient.put(ENDPOINTS.AUTH.PROFILE, profileData);
+        if (response.data?.user) {
+            localStorage.setItem('user', JSON.stringify(response.data.user));
+        }
+        return response.data;
+    },
 };
 
 export default authService;

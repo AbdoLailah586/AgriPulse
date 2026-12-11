@@ -437,3 +437,135 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id);
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id);
 CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at DESC);
+
+-- =====================================================================
+-- 14. EXTENDED USER BILLING, QUOTAS, PERMISSIONS & SETTINGS
+-- =====================================================================
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_tier VARCHAR(30) DEFAULT 'FREE';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_status VARCHAR(30) DEFAULT 'ACTIVE';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS monthly_price_usd NUMERIC(10, 2) DEFAULT 0.00;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS next_billing_date TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS permissions_json JSONB DEFAULT '{"canControlPumps": false, "canExportData": true, "canUseRAG": true, "canUseVision": true, "canEditThresholds": false, "maxPumps": 10}'::jsonb;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS user_settings_json JSONB DEFAULT '{"language": "en", "notifications": true, "theme": "living_intelligence", "refreshIntervalMs": 5000}'::jsonb;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notes TEXT;
+
+-- =====================================================================
+-- 15. SUBSCRIPTIONS & BILLING TRANSACTIONS
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS billing_transactions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    plan_tier VARCHAR(30) NOT NULL,
+    amount_usd NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    currency VARCHAR(10) DEFAULT 'USD',
+    status VARCHAR(20) NOT NULL DEFAULT 'PAID' CHECK (status IN ('PAID', 'PENDING', 'FAILED', 'REFUNDED')),
+    payment_method VARCHAR(60) DEFAULT 'Card / Manual',
+    reference_code VARCHAR(120),
+    period_start TIMESTAMPTZ DEFAULT NOW(),
+    period_end TIMESTAMPTZ DEFAULT NOW() + INTERVAL '30 days',
+    recorded_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    notes TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_billing_user ON billing_transactions(user_id, created_at DESC);
+
+-- =====================================================================
+-- 16. FIRST-PARTY VISITOR, COOKIE, SOURCE & PAGE-DWELL ANALYTICS
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS visitor_sessions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    visitor_cookie_id VARCHAR(120) NOT NULL,
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    entry_path VARCHAR(255) NOT NULL DEFAULT '/',
+    referrer_raw VARCHAR(1000),
+    referrer_source VARCHAR(80) NOT NULL DEFAULT 'Direct Link',
+    utm_source VARCHAR(120),
+    utm_medium VARCHAR(120),
+    utm_campaign VARCHAR(120),
+    ip_address VARCHAR(64),
+    user_agent VARCHAR(600),
+    device_type VARCHAR(40) DEFAULT 'Desktop',
+    browser VARCHAR(60) DEFAULT 'Unknown',
+    os VARCHAR(60) DEFAULT 'Unknown',
+    language VARCHAR(20) DEFAULT 'en',
+    screen_resolution VARCHAR(32),
+    cookie_consent VARCHAR(30) DEFAULT 'accepted',
+    cookies_snapshot_json JSONB DEFAULT '{}'::jsonb,
+    total_duration_sec INTEGER DEFAULT 0,
+    page_count INTEGER DEFAULT 0,
+    started_at TIMESTAMPTZ DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_visitor_sessions_cookie ON visitor_sessions(visitor_cookie_id);
+CREATE INDEX IF NOT EXISTS idx_visitor_sessions_source ON visitor_sessions(referrer_source);
+CREATE INDEX IF NOT EXISTS idx_visitor_sessions_last_seen ON visitor_sessions(last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS visitor_page_events (
+    id BIGSERIAL PRIMARY KEY,
+    session_id UUID REFERENCES visitor_sessions(id) ON DELETE CASCADE,
+    visitor_cookie_id VARCHAR(120) NOT NULL,
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    event_type VARCHAR(30) NOT NULL DEFAULT 'pageview',
+    page_path VARCHAR(255) NOT NULL,
+    page_title VARCHAR(200),
+    action_name VARCHAR(150),
+    action_meta_json JSONB DEFAULT '{}'::jsonb,
+    duration_seconds INTEGER DEFAULT 0,
+    entered_at TIMESTAMPTZ DEFAULT NOW(),
+    left_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_visitor_events_session ON visitor_page_events(session_id, entered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_visitor_events_page ON visitor_page_events(page_path);
+
+-- =====================================================================
+-- 17. SITE-WIDE CUSTOMIZATIONS & FEATURE FLAGS
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS site_customizations (
+    id INTEGER PRIMARY KEY DEFAULT 1,
+    site_title VARCHAR(120) NOT NULL DEFAULT 'AgriPulse',
+    site_tagline VARCHAR(255) NOT NULL DEFAULT 'Living Intelligence for Smart Irrigation',
+    primary_color VARCHAR(20) NOT NULL DEFAULT '#173F35',
+    accent_color VARCHAR(20) NOT NULL DEFAULT '#C7F36B',
+    banner_enabled BOOLEAN DEFAULT FALSE,
+    banner_text TEXT DEFAULT '',
+    banner_type VARCHAR(20) DEFAULT 'INFO',
+    maintenance_mode BOOLEAN DEFAULT FALSE,
+    allow_public_signup BOOLEAN DEFAULT TRUE,
+    show_demo_login BOOLEAN DEFAULT FALSE,
+    enable_cookie_tracker BOOLEAN DEFAULT TRUE,
+    cookie_banner_enabled BOOLEAN DEFAULT TRUE,
+    cookie_banner_text TEXT DEFAULT 'AgriPulse uses first-party cookies & analytics to secure sessions, measure engagement across pages, and optimize live telemetry.',
+    enable_ai_copilot BOOLEAN DEFAULT TRUE,
+    enable_field_vision BOOLEAN DEFAULT TRUE,
+    enable_work_orders BOOLEAN DEFAULT TRUE,
+    enable_live_controls BOOLEAN DEFAULT TRUE,
+    default_language VARCHAR(10) DEFAULT 'en',
+    support_email VARCHAR(255) DEFAULT 'admin@agripulse.ai',
+    footer_text VARCHAR(255) DEFAULT 'AgriPulse Cyber-Physical Platform — Live Telemetry',
+    custom_config_json JSONB DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT single_row_site_customizations CHECK (id = 1)
+);
+
+-- =====================================================================
+-- 18. LIVE CONNECTED ESP32 HARDWARE RIGS
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS esp32_devices (
+    device_id VARCHAR(80) PRIMARY KEY,
+    pump_id VARCHAR(50),
+    firmware_version VARCHAR(80),
+    last_rssi INTEGER,
+    last_ip VARCHAR(64),
+    packets_received INTEGER DEFAULT 0,
+    last_payload_json JSONB,
+    last_seen_at TIMESTAMPTZ DEFAULT NOW(),
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);

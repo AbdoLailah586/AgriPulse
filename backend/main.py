@@ -9,6 +9,9 @@ Central REST & WebSocket API unifying:
 - React 18 / Vite Presentation Layer (REST & Real-Time WebSockets)
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -22,11 +25,14 @@ from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 from fastapi import (
     APIRouter,
+    Depends,
     FastAPI,
     File,
     Form,
+    Header,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -74,10 +80,106 @@ async def lifespan(app: FastAPI):
     logger.info("AgriPulse Unified Gateway starting up...")
     if db.ping():
         logger.info("Connected to Neon PostgreSQL database.")
+        try:
+            db.ensure_schema_bootstrapped()
+            logger.info("Neon PostgreSQL schema & clean baseline verified.")
+        except Exception as e:
+            logger.warning(f"Schema bootstrap check warning: {e}")
     else:
         logger.warning("Neon PostgreSQL unreachable — running with in-memory fallback.")
     yield
     logger.info("AgriPulse Unified Gateway shutting down.")
+
+
+AUTH_SECRET = os.getenv("AUTH_SECRET") or hashlib.sha256(
+    (os.getenv("DATABASE_URL") or "agripulse-v3-secret").encode("utf-8")
+).hexdigest()
+TOKEN_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(txt: str) -> bytes:
+    pad = "=" * (-len(txt) % 4)
+    return base64.urlsafe_b64decode(txt + pad)
+
+
+def create_access_token(user: Dict[str, Any]) -> str:
+    header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    payload_dict = {
+        "sub": user["id"],
+        "email": user["email"],
+        "role": user.get("role", "RELIABILITY_ENGINEER"),
+        "iat": int(time.time()),
+        "exp": int(time.time()) + TOKEN_TTL_SECONDS,
+    }
+    payload = _b64url_encode(json.dumps(payload_dict, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header}.{payload}".encode("ascii")
+    sig = hmac.new(AUTH_SECRET.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64url_encode(sig)}"
+
+
+def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
+    try:
+        parts = (token or "").strip().split(".")
+        if len(parts) != 3:
+            return None
+        header_b64, payload_b64, sig_b64 = parts
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        expected_sig = hmac.new(AUTH_SECRET.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        if not hmac.compare_digest(_b64url_decode(sig_b64), expected_sig):
+            return None
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def get_current_user_optional(authorization: Optional[str] = Header(default=None)) -> Optional[Dict[str, Any]]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    token = authorization.split(" ", 1)[1].strip()
+    claims = decode_access_token(token)
+    if not claims or not claims.get("sub"):
+        return None
+    if db.is_configured:
+        try:
+            user = db.get_user_by_id(claims["sub"])
+            if user and user.get("isActive", True):
+                return user
+            return None
+        except Exception as e:
+            logger.warning(f"Auth lookup failed: {e}")
+    return {
+        "id": claims["sub"],
+        "email": claims.get("email", ""),
+        "role": claims.get("role", "VIEWER"),
+        "isActive": True,
+    }
+
+
+def require_current_user(user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)) -> Dict[str, Any]:
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    return user
+
+
+def require_admin(user: Dict[str, Any] = Depends(require_current_user)) -> Dict[str, Any]:
+    role = str(user.get("role") or "").upper()
+    if role not in ("SUPER_ADMIN", "OPERATIONS_ADMIN", "ADMIN"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator privileges required.")
+    return user
+
+
+def _extract_client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip") or ""
+    if fwd:
+        return fwd.split(",")[0].strip()[:64]
+    return (request.client.host if request.client else "")[:64]
 
 
 app = FastAPI(
@@ -167,6 +269,7 @@ class TelemetryReadings(BaseModel):
 
 class TelemetryIngestPayload(BaseModel):
     pump_id: str = Field(..., example="P-04")
+    device_id: Optional[str] = Field(default=None, description="Hardware MAC / unique MCU identifier")
     timestamp: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
     mode: Optional[str] = Field(default="prototype")
     readings: TelemetryReadings
@@ -183,6 +286,111 @@ class RegisterRequest(BaseModel):
     name: str
     email: str
     password: str
+
+
+class ProfileUpdateRequest(BaseModel):
+    displayName: Optional[str] = None
+    phone: Optional[str] = None
+    settings: Optional[Dict[str, Any]] = None
+
+
+class VisitorTrackRequest(BaseModel):
+    visitor_cookie_id: str
+    session_id: Optional[str] = None
+    user_id: Optional[str] = None
+    event_type: Optional[str] = "pageview"
+    page_path: str = "/"
+    page_title: Optional[str] = ""
+    duration_seconds: Optional[float] = 0.0
+    referrer: Optional[str] = ""
+    referrer_url: Optional[str] = ""
+    landing_url: Optional[str] = ""
+    utm_source: Optional[str] = None
+    utm_medium: Optional[str] = None
+    utm_campaign: Optional[str] = None
+    utm_term: Optional[str] = None
+    utm_content: Optional[str] = None
+    screen_resolution: Optional[str] = None
+    language: Optional[str] = None
+    timezone: Optional[str] = None
+    cookie_consent: Optional[str] = None
+    cookie_consent_status: Optional[str] = None
+    cookies: Optional[Dict[str, Any]] = None
+    action_name: Optional[str] = None
+    action_meta: Optional[Dict[str, Any]] = None
+    action_metadata: Optional[Dict[str, Any]] = None
+
+
+class AdminCreateUserRequest(BaseModel):
+    fullName: str
+    email: str
+    password: str
+    role: str = "RELIABILITY_ENGINEER"
+    planTier: str = "FREE"
+    billingStatus: str = "ACTIVE"
+    monthlyPriceUsd: float = 0.0
+    permissions: Optional[Dict[str, Any]] = None
+    settings: Optional[Dict[str, Any]] = None
+    notes: Optional[str] = None
+
+
+class AdminUpdateUserRequest(BaseModel):
+    fullName: Optional[str] = None
+    role: Optional[str] = None
+    isActive: Optional[bool] = None
+    planTier: Optional[str] = None
+    billingStatus: Optional[str] = None
+    monthlyPriceUsd: Optional[float] = None
+    nextBillingDate: Optional[str] = None
+    permissions: Optional[Dict[str, Any]] = None
+    settings: Optional[Dict[str, Any]] = None
+    notes: Optional[str] = None
+    newPassword: Optional[str] = None
+
+
+class AdminBillingRequest(BaseModel):
+    userId: str
+    amountUsd: float
+    planTier: Optional[str] = "PRO"
+    paymentMethod: Optional[str] = "CARD"
+    status: Optional[str] = "PAID"
+    referenceCode: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class AdminCustomizationsRequest(BaseModel):
+    siteTitle: Optional[str] = None
+    siteTagline: Optional[str] = None
+    primaryColor: Optional[str] = None
+    accentColor: Optional[str] = None
+    bannerEnabled: Optional[bool] = None
+    bannerText: Optional[str] = None
+    bannerType: Optional[str] = None
+    maintenanceMode: Optional[bool] = None
+    allowPublicSignup: Optional[bool] = None
+    showDemoLogin: Optional[bool] = None
+    enableCookieTracker: Optional[bool] = None
+    cookieBannerEnabled: Optional[bool] = None
+    cookieBannerText: Optional[str] = None
+    enableAICopilot: Optional[bool] = None
+    enableFieldVision: Optional[bool] = None
+    enableWorkOrders: Optional[bool] = None
+    enableLiveControls: Optional[bool] = None
+    defaultLanguage: Optional[str] = None
+    supportEmail: Optional[str] = None
+    footerText: Optional[str] = None
+    customConfig: Optional[Dict[str, Any]] = None
+
+
+class AdminNavItemRequest(BaseModel):
+    titleEn: Optional[str] = None
+    titleAr: Optional[str] = None
+    isVisible: Optional[bool] = None
+    sortOrder: Optional[int] = None
+
+
+class AdminPurgeRequest(BaseModel):
+    scope: str = Field(..., description="telemetry | alerts | work_orders | crop_scans | visitors | all_operational")
 
 
 class ControlRequest(BaseModel):
@@ -503,14 +711,14 @@ def predict_hybrid_rul(
 
 
 @api_router.post("/telemetry/ingest", status_code=status.HTTP_201_CREATED)
-async def ingest_telemetry(payload: TelemetryIngestPayload):
+async def ingest_telemetry(payload: TelemetryIngestPayload, request: Request):
     """Ingests ESP32 telemetry packet (Track A + Track B), runs ML + Model 3 RUL, saves to Neon DB, and broadcasts via WS."""
     reading = {
         "pump_id": payload.pump_id,
         "timestamp": payload.timestamp or datetime.now(timezone.utc),
         "mode": payload.mode or "prototype",
         "sensor_00": payload.readings.sensor_00,
-        "sensor_04": payload.readings.sensor_04 or (2500.0 if payload.mode == "prototype" else 634.0),
+        "sensor_04": payload.readings.sensor_04 if payload.readings.sensor_04 is not None else (2500.0 if (payload.mode or "prototype") == "prototype" else 634.0),
         "sensor_05": payload.readings.sensor_05,
         "sensor_11": payload.readings.sensor_11 if payload.readings.sensor_11 is not None else payload.readings.sensor_05,
         "sensor_13": payload.readings.sensor_13,
@@ -527,6 +735,13 @@ async def ingest_telemetry(payload: TelemetryIngestPayload):
     pred = engine.process_reading(reading)
     rul_out = engine.compute_hybrid_rul(reading=None, daily_hours=8.0)
 
+    device_meta = {
+        "device_id": payload.device_id or f"esp32-{payload.pump_id}",
+        "firmware_version": payload.firmware_version,
+        "rssi": payload.rssi,
+        "ip": _extract_client_ip(request),
+    }
+
     try:
         if db.is_configured:
             merged_pred = dict(pred)
@@ -535,7 +750,7 @@ async def ingest_telemetry(payload: TelemetryIngestPayload):
                 f"{int(round(rul_out['rul_p10_conservative_hours']))}h – "
                 f"{int(round(rul_out['rul_p90_optimistic_hours']))}h (P10–P90)"
             )
-            db.record_telemetry_and_prediction(payload.pump_id, reading, merged_pred)
+            db.record_telemetry_and_prediction(payload.pump_id, reading, merged_pred, device_meta=device_meta)
             if pred["status"] in ("WARNING", "CRITICAL") and pred["persistence_active_mins"] in (5, 8):
                 _persist_ml_alert_and_wo(payload.pump_id, pred)
     except Exception as e:
@@ -545,8 +760,12 @@ async def ingest_telemetry(payload: TelemetryIngestPayload):
     await manager.broadcast_telemetry({
         "type": "TELEMETRY_UPDATE",
         "pumpId": payload.pump_id,
+        "deviceId": device_meta["device_id"],
+        "rssi": payload.rssi,
+        "firmwareVersion": payload.firmware_version,
         "timestamp": reading["timestamp"].isoformat(),
         "readings": payload.readings.model_dump(),
+        "fieldEnvironment": _get_latest_field_env(payload.pump_id),
         "prediction": pred,
         "rul": rul_out,
         "severity": severity,
@@ -573,50 +792,56 @@ async def ingest_telemetry(payload: TelemetryIngestPayload):
     }
 
 
-# --- Auth Endpoints ---
+# --- Auth Endpoints (Real Neon PostgreSQL + HMAC Token Auth) ---
 @api_router.post("/auth/login")
-def login(req: LoginRequest):
-    return {
-        "success": True,
-        "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.agripulse_neon_jwt_token",
-        "user": {
-            "id": "a0000000-0000-0000-0000-000000000002",
-            "displayName": "Tariq Mansour",
-            "email": req.email,
-            "role": "Lead Reliability Engineer",
-            "organizationId": "sector-delta-7",
-        },
-    }
+def login(req: LoginRequest, request: Request):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required for authentication.")
+    try:
+        user = db.authenticate_user(req.email, req.password)
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+    token = create_access_token(user)
+    db.write_audit_log(user["id"], "USER_LOGIN", "users", user["id"], {"email": user["email"], "ip": _extract_client_ip(request)})
+    return {"success": True, "token": token, "user": user}
 
 
-@api_router.post("/auth/register")
-def register(req: RegisterRequest):
-    return {
-        "success": True,
-        "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.agripulse_neon_jwt_token",
-        "user": {
-            "id": f"usr-{int(time.time())}",
-            "displayName": req.name,
-            "email": req.email,
-            "role": "Field Reliability Engineer",
-            "organizationId": "sector-delta-7",
-        },
-    }
+@api_router.post("/auth/register", status_code=status.HTTP_201_CREATED)
+def register(req: RegisterRequest, request: Request):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required for registration.")
+    try:
+        cfg = db.get_site_customizations()
+        if not cfg.get("allowPublicSignup", True):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Public registration is disabled by administrator.")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+    if len((req.password or "").strip()) < 6:
+        raise HTTPException(status_code=422, detail="Password must be at least 6 characters.")
+    try:
+        user = db.register_user(name=req.name.strip(), email=req.email, password=req.password, role_name="RELIABILITY_ENGINEER")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    token = create_access_token(user)
+    db.write_audit_log(user["id"], "USER_REGISTER", "users", user["id"], {"email": user["email"], "ip": _extract_client_ip(request)})
+    return {"success": True, "token": token, "user": user}
 
 
 @api_router.get("/auth/profile")
+def get_profile(user: Dict[str, Any] = Depends(require_current_user)):
+    return {"success": True, "user": user}
+
+
 @api_router.put("/auth/profile")
-def profile():
-    return {
-        "success": True,
-        "user": {
-            "id": "a0000000-0000-0000-0000-000000000002",
-            "displayName": "Tariq Mansour",
-            "email": "t.mansour@agripulse.ai",
-            "role": "Lead Reliability Engineer",
-            "organizationId": "sector-delta-7",
-        },
-    }
+def update_profile(req: ProfileUpdateRequest, user: Dict[str, Any] = Depends(require_current_user)):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    updated = db.update_user_profile(user["id"], req.model_dump(exclude_unset=True))
+    return {"success": True, "user": updated or user}
 
 
 # --- Dashboard & Sectors ---
@@ -628,6 +853,7 @@ def get_dashboard_overview():
     crit = sum(1 for p in pumps if p["status"] == "CRITICAL")
     warn = sum(1 for p in pumps if p["status"] == "WARNING")
     healthy = sum(1 for p in pumps if p["status"] in ("HEALTHY", "STANDBY"))
+    total_hectares = round(sum(float(s.get("areaHectares") or 0.0) for s in sectors), 1)
     return {
         "success": True,
         "data": {
@@ -636,15 +862,15 @@ def get_dashboard_overview():
                 "criticalCount": crit,
                 "warningCount": warn,
                 "healthyCount": healthy,
-                "healthyPercent": int((healthy / total) * 100),
-                "warningPercent": int((warn / total) * 100),
-                "criticalPercent": int((crit / total) * 100),
-                "avgHealthScore": int(sum(p["healthScore"] for p in pumps) / total),
+                "healthyPercent": int((healthy / total) * 100) if pumps else 0,
+                "warningPercent": int((warn / total) * 100) if pumps else 0,
+                "criticalPercent": int((crit / total) * 100) if pumps else 0,
+                "avgHealthScore": int(sum(p["healthScore"] for p in pumps) / total) if pumps else 0,
                 "totalFlowRateLpm": round(sum(p["metrics"]["flowRate"] for p in pumps), 1),
                 "totalPowerKw": round(sum(p["metrics"]["powerKw"] for p in pumps), 1),
                 "onlinePumpsCount": len(pumps),
                 "activeSectorsCount": len(sectors),
-                "totalHectaresCovered": 4370,
+                "totalHectaresCovered": total_hectares,
             },
             "sectors": sectors,
         },
@@ -1100,6 +1326,189 @@ def update_settings(req: SettingsUpdateRequest):
         logger.warning(f"DB update_settings fallback: {e}")
     FALLBACK_SETTINGS.update(updates)
     return {"success": True, "message": "Settings updated", "data": FALLBACK_SETTINGS}
+
+
+# --- Public First-Party Visitor Analytics & Site Configuration ---
+@api_router.post("/analytics/track")
+def track_visitor(
+    req: VisitorTrackRequest,
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+):
+    if not db.is_configured:
+        return {"success": True, "data": {"tracked": False}}
+    try:
+        payload = req.model_dump()
+        evt = str(payload.get("event_type") or "pageview").lower()
+        if evt == "page_view":
+            evt = "pageview"
+        elif evt == "page_leave":
+            evt = "leave"
+        payload["event_type"] = evt
+        if not payload.get("referrer") and payload.get("referrer_url"):
+            payload["referrer"] = payload["referrer_url"]
+        if not payload.get("cookie_consent") and payload.get("cookie_consent_status"):
+            payload["cookie_consent"] = payload["cookie_consent_status"]
+        if not payload.get("action_meta") and payload.get("action_metadata"):
+            payload["action_meta"] = payload["action_metadata"]
+        if current_user and not payload.get("user_id"):
+            payload["user_id"] = current_user["id"]
+        res = db.track_visitor_event(
+            payload,
+            client_ip=_extract_client_ip(request),
+            user_agent=request.headers.get("user-agent", ""),
+        )
+        return {"success": True, "data": res}
+    except Exception as e:
+        logger.warning(f"Visitor track error: {e}")
+        return {"success": False, "error": str(e)}
+
+
+@api_router.get("/public/config")
+def get_public_config():
+    if not db.is_configured:
+        return {"success": True, "data": {"customizations": {}, "navItems": []}}
+    try:
+        return {
+            "success": True,
+            "data": {
+                "customizations": db.get_site_customizations(),
+                "navItems": db.get_ui_nav_items(),
+            },
+        }
+    except Exception as e:
+        logger.warning(f"Public config error: {e}")
+        return {"success": True, "data": {"customizations": {}, "navItems": []}}
+
+
+# --- Admin-Only Control Center Endpoints ---
+@api_router.get("/admin/overview")
+def admin_overview(admin: Dict[str, Any] = Depends(require_admin)):
+    return {
+        "success": True,
+        "data": {
+            "analytics": db.admin_get_analytics_summary(),
+            "esp32Devices": db.admin_get_esp32_devices(),
+            "customizations": db.get_site_customizations(),
+            "navItems": db.get_ui_nav_items(),
+        },
+    }
+
+
+@api_router.get("/admin/visitors/{session_id}")
+def admin_visitor_timeline(session_id: str, admin: Dict[str, Any] = Depends(require_admin)):
+    return {"success": True, "data": db.admin_get_session_timeline(session_id)}
+
+
+@api_router.get("/admin/users")
+def admin_get_users(admin: Dict[str, Any] = Depends(require_admin)):
+    return {"success": True, "data": db.admin_list_users()}
+
+
+@api_router.post("/admin/users", status_code=status.HTTP_201_CREATED)
+def admin_create_user(req: AdminCreateUserRequest, request: Request, admin: Dict[str, Any] = Depends(require_admin)):
+    if len((req.password or "").strip()) < 6:
+        raise HTTPException(status_code=422, detail="Password must be at least 6 characters.")
+    try:
+        user = db.register_user(
+            name=req.fullName,
+            email=req.email,
+            password=req.password,
+            role_name=req.role,
+            plan_tier=req.planTier,
+            billing_status=req.billingStatus,
+            monthly_price_usd=req.monthlyPriceUsd,
+            permissions=req.permissions,
+            user_settings=req.settings,
+            notes=req.notes,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    db.write_audit_log(admin["id"], "ADMIN_CREATE_USER", "users", user["id"], {"email": user["email"], "role": req.role, "ip": _extract_client_ip(request)})
+    return {"success": True, "data": user}
+
+
+@api_router.put("/admin/users/{user_id}")
+def admin_edit_user(user_id: str, req: AdminUpdateUserRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    updated = db.admin_update_user(user_id, req.model_dump(exclude_unset=True), admin_id=admin["id"])
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return {"success": True, "data": updated}
+
+
+@api_router.delete("/admin/users/{user_id}")
+def admin_remove_user(user_id: str, admin: Dict[str, Any] = Depends(require_admin)):
+    if user_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="Cannot delete your own active admin account.")
+    if not db.admin_delete_user(user_id, admin_id=admin["id"]):
+        raise HTTPException(status_code=404, detail="User not found.")
+    return {"success": True, "message": "User deleted."}
+
+
+@api_router.get("/admin/billing")
+def admin_get_billing(admin: Dict[str, Any] = Depends(require_admin)):
+    return {
+        "success": True,
+        "data": {
+            "transactions": db.admin_list_billing_transactions(limit=150),
+            "users": db.admin_list_users(),
+        },
+    }
+
+
+@api_router.post("/admin/billing", status_code=status.HTTP_201_CREATED)
+def admin_add_payment(req: AdminBillingRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    tx = db.admin_record_payment(req.model_dump(), admin_id=admin["id"])
+    return {"success": True, "data": tx}
+
+
+@api_router.get("/admin/customizations")
+def admin_get_customizations(admin: Dict[str, Any] = Depends(require_admin)):
+    return {
+        "success": True,
+        "data": {
+            "customizations": db.get_site_customizations(),
+            "navItems": db.get_ui_nav_items(),
+        },
+    }
+
+
+@api_router.put("/admin/customizations")
+def admin_put_customizations(req: AdminCustomizationsRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    updated = db.update_site_customizations(req.model_dump(exclude_unset=True), admin_id=admin["id"])
+    return {"success": True, "data": updated}
+
+
+@api_router.put("/admin/nav-items/{item_id}")
+def admin_put_nav_item(item_id: str, req: AdminNavItemRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    updated = db.update_ui_nav_item(item_id, req.model_dump(exclude_unset=True), admin_id=admin["id"])
+    return {"success": True, "data": updated}
+
+
+@api_router.get("/admin/hardware")
+def admin_get_hardware(admin: Dict[str, Any] = Depends(require_admin)):
+    return {
+        "success": True,
+        "data": {
+            "devices": db.admin_get_esp32_devices(),
+            "pumps": _safe_get_pumps(),
+        },
+    }
+
+
+@api_router.get("/admin/audit-logs")
+def admin_get_logs(admin: Dict[str, Any] = Depends(require_admin)):
+    return {"success": True, "data": db.admin_get_audit_logs(limit=150)}
+
+
+@api_router.post("/admin/purge")
+def admin_purge(req: AdminPurgeRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    if req.scope in ("telemetry", "all_operational"):
+        engine_registry.engines.clear()
+        rul_registry.models.clear()
+        _latest_field_env.clear()
+    deleted = db.admin_purge_data(req.scope, admin_id=admin["id"])
+    return {"success": True, "deleted": deleted}
 
 
 app.include_router(api_router, prefix="/api")

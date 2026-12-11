@@ -9,9 +9,9 @@ const ONBOARDING_STEPS = [
     {
         badge: "LIVING INTELLIGENCE",
         title: "Your irrigation network, continuously alive.",
-        subtitle: "AgriPulse bridges the physical domain of hydraulic pumps with AI, monitoring 18 high-capacity pumps across 4,370 hectares in real time.",
+        subtitle: "AgriPulse bridges physical hydraulic pump telemetry with ML, Weibull RUL forecasting, and Field Vision across live irrigated sectors.",
         accentColor: "#173F35",
-        highlightPill: "18 Smart Pumps • 3 Sectors",
+        highlightPill: "ESP32 Live Rig • Cloud RAG & CV",
         renderIllustration: () => (
             <div className="relative w-44 h-44 mx-auto flex items-center justify-center">
                 {/* Organic pulsing ripples */}

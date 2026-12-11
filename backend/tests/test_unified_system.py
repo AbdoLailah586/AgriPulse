@@ -122,7 +122,7 @@ def test_neon_and_fastapi_gateway():
 
     p = client.get("/api/v1/pumps")
     assert p.status_code == 200
-    assert p.json()["total"] >= 6
+    assert isinstance(p.json()["data"], list)
 
     pred = client.post("/api/v1/predict?hydrate_if_cold=true", json={
         "pump_id": "P-04",
@@ -288,3 +288,99 @@ def test_end_to_end_cross_subsystem_coupling():
     assert graph["hardware_field_environment"]["soil_moisture_pct"] == 18.5
     assert graph["ml_and_rul_shared_buffer"]["latest_rul"] is not None
     assert graph["latest_cv_crop_scan"] is not None
+
+
+def test_prototype_stagnation_ignores_unmounted_adxl2_and_ds18b20():
+    eng = engine_registry.get_or_create("PYTEST_PROTO_UNMOUNTED")
+    base = datetime(2026, 2, 1, 10, 0, 0, tzinfo=timezone.utc)
+    for i in range(62):
+        res = eng.process_reading({
+            "pump_id": "PYTEST_PROTO_UNMOUNTED",
+            "mode": "prototype",
+            "timestamp": (base + timedelta(minutes=i)).isoformat(),
+            "sensor_00": 0.25 + 0.01 * (i % 3),
+            "sensor_04": 2500.0,
+            "sensor_05": 0.45,
+            "sensor_11": 0.45,
+            "sensor_13": 0.0,
+            "sensor_28": 2.4,
+            "sensor_40": 0.0,
+        })
+    flagged = {a["sensor_id"] for a in (res.get("stagnation_alerts") or [])}
+    assert "sensor_13" not in flagged
+    assert "sensor_40" not in flagged
+    assert res["status"] != "CRITICAL"
+
+
+def test_real_auth_rbac_admin_billing_cookies_and_customizations():
+    import uuid
+    client = TestClient(app)
+
+    # 1. Unauthenticated access to Admin must return 401
+    assert client.get("/api/v1/admin/overview").status_code == 401
+
+    # 2. SuperAdmin real DB login
+    admin_login = client.post("/api/v1/auth/login", json={
+        "email": "admin@agripulse.ai",
+        "password": "AgriPulseAdmin!2026",
+    })
+    assert admin_login.status_code == 200
+    admin_token = admin_login.json()["token"]
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    # 3. Create non-admin user via public registration and verify 403 on admin routes
+    test_email = f"pytest_{uuid.uuid4().hex[:8]}@agripulse.ai"
+    reg = client.post("/api/v1/auth/register", json={
+        "name": "Pytest Field User",
+        "email": test_email,
+        "password": "Password123!",
+    })
+    assert reg.status_code == 201
+    user_id = reg.json()["user"]["id"]
+    user_token = reg.json()["token"]
+    assert client.get("/api/v1/admin/overview", headers={"Authorization": f"Bearer {user_token}"}).status_code == 403
+
+    # 4. Track anonymous cookie visitor from Google Search + page leave dwell duration
+    vid = f"vid_pytest_{uuid.uuid4().hex[:8]}"
+    pv = client.post("/api/v1/analytics/track", json={
+        "visitor_cookie_id": vid,
+        "event_type": "pageview",
+        "page_path": "/operations",
+        "referrer": "https://www.google.com/search?q=agripulse+iot",
+        "cookie_consent": "accepted",
+    })
+    assert pv.status_code == 200
+    sid = pv.json()["data"]["session_id"]
+    assert pv.json()["data"]["referrer_source"] == "Google Search"
+
+    lv = client.post("/api/v1/analytics/track", json={
+        "visitor_cookie_id": vid,
+        "session_id": sid,
+        "event_type": "leave",
+        "page_path": "/operations",
+        "duration_seconds": 42,
+    })
+    assert lv.status_code == 200
+
+    # 5. Admin inspects visitor journey, records payment, updates customization, then restores clean DB
+    tl = client.get(f"/api/v1/admin/visitors/{sid}", headers=admin_headers)
+    assert tl.status_code == 200
+    assert tl.json()["data"]["session"]["totalDurationSec"] >= 42
+
+    pay = client.post("/api/v1/admin/billing", headers=admin_headers, json={
+        "userId": user_id,
+        "planTier": "PRO",
+        "amountUsd": 49.0,
+        "paymentMethod": "CARD",
+        "status": "PAID",
+    })
+    assert pay.status_code == 201
+
+    pub = client.get("/api/v1/public/config")
+    assert pub.status_code == 200
+    assert "customizations" in pub.json()["data"]
+
+    # Cleanup test user and test rows cleanly
+    assert client.delete(f"/api/v1/admin/users/{user_id}", headers=admin_headers).status_code == 200
+    assert client.post("/api/v1/admin/purge", headers=admin_headers, json={"scope": "visitors"}).status_code == 200
+    assert client.post("/api/v1/admin/purge", headers=admin_headers, json={"scope": "all_operational"}).status_code == 200

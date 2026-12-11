@@ -1,16 +1,20 @@
 """
 AgriPulse Neon PostgreSQL Database Persistence Layer.
 Connects FastAPI Unified Gateway to Neon Serverless PostgreSQL (`neondb`)
-using psycopg 3 with clean schema initialization, seed loading, and
-graceful in-memory fallback if DATABASE_URL is unset or temporarily offline.
+using psycopg 3 with idempotent schema initialization, zero fake operational data,
+real RBAC authentication, billing, site customizations, and visitor/cookie analytics.
 """
 
+import hashlib
+import hmac
 import json
 import logging
 import os
-from datetime import datetime, timezone
+import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import psycopg
@@ -31,8 +35,99 @@ def get_database_url() -> Optional[str]:
     return url.strip() if url and url.strip() else None
 
 
+def hash_password(plain_password: str, iterations: int = 200_000) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt.encode("utf-8"), iterations)
+    return f"pbkdf2_sha256${iterations}${salt}${dk.hex()}"
+
+
+def verify_password(plain_password: str, stored_hash: str) -> bool:
+    if not stored_hash or not plain_password:
+        return False
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        try:
+            _, iter_str, salt, hex_hash = stored_hash.split("$", 3)
+            dk = hashlib.pbkdf2_hmac(
+                "sha256",
+                plain_password.encode("utf-8"),
+                salt.encode("utf-8"),
+                int(iter_str),
+            )
+            return hmac.compare_digest(dk.hex(), hex_hash)
+        except Exception:
+            return False
+    return hmac.compare_digest(plain_password, stored_hash)
+
+
+def classify_referrer(referrer_raw: Optional[str], utm_source: Optional[str] = None) -> str:
+    """Classifies traffic origin (Google Search, Facebook, Instagram, Direct Link, etc.)."""
+    src = (utm_source or "").strip().lower()
+    ref = (referrer_raw or "").strip().lower()
+    combined = f"{src} {ref}".strip()
+
+    if not combined:
+        return "Direct Link"
+    if any(k in combined for k in ("google.", "utm_source=google", "gclid", "googleapis")):
+        return "Google Search"
+    if any(k in combined for k in ("facebook.", "fb.com", "fbclid", "m.facebook", "l.facebook")):
+        return "Facebook"
+    if any(k in combined for k in ("instagram.", "l.instagram")):
+        return "Instagram"
+    if any(k in combined for k in ("youtube.", "youtu.be")):
+        return "YouTube"
+    if any(k in combined for k in ("linkedin.", "lnkd.in")):
+        return "LinkedIn"
+    if any(k in combined for k in ("twitter.", "x.com", "t.co")):
+        return "Twitter / X"
+    if "tiktok." in combined:
+        return "TikTok"
+    if any(k in combined for k in ("bing.", "yahoo.", "duckduckgo.")):
+        return "Search Engine"
+    if any(k in combined for k in ("whatsapp", "telegram", "t.me", "wa.me")):
+        return "Messaging Link"
+    if "github." in combined:
+        return "GitHub"
+    if ref:
+        try:
+            host = urlparse(referrer_raw).netloc.lower()
+            if host:
+                return f"Referral ({host})"
+        except Exception:
+            pass
+    return f"UTM ({utm_source})" if utm_source else "Direct Link"
+
+
+def parse_user_agent(ua: Optional[str]) -> Dict[str, str]:
+    s = (ua or "").lower()
+    device = "Mobile" if any(k in s for k in ("mobile", "android", "iphone", "ipad")) else "Desktop"
+    if "edg/" in s:
+        browser = "Edge"
+    elif "chrome/" in s and "edg" not in s:
+        browser = "Chrome"
+    elif "firefox/" in s:
+        browser = "Firefox"
+    elif "safari/" in s and "chrome" not in s:
+        browser = "Safari"
+    else:
+        browser = "Other"
+
+    if "windows" in s:
+        os_name = "Windows"
+    elif "android" in s:
+        os_name = "Android"
+    elif "iphone" in s or "ipad" in s or "ios" in s:
+        os_name = "iOS"
+    elif "mac os" in s or "macintosh" in s:
+        os_name = "macOS"
+    elif "linux" in s:
+        os_name = "Linux"
+    else:
+        os_name = "Unknown"
+    return {"device_type": device, "browser": browser, "os": os_name}
+
+
 class NeonDatabase:
-    """Synchronous psycopg3 repository helper with automatic fallback awareness."""
+    """Synchronous psycopg3 repository helper with full persistence and admin analytics."""
 
     def __init__(self, dsn: Optional[str] = None):
         self._explicit_dsn = dsn
@@ -48,7 +143,7 @@ class NeonDatabase:
     def connect(self):
         if not self.dsn:
             raise RuntimeError("DATABASE_URL is not configured.")
-        return psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=10)
+        return psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=12)
 
     def ping(self) -> bool:
         if not self.is_configured:
@@ -63,7 +158,7 @@ class NeonDatabase:
             return False
 
     def init_schema_and_seed(self) -> Dict[str, Any]:
-        """Executes schema.sql and seed_data.sql idempotently on Neon PostgreSQL."""
+        """Executes schema.sql and clean seed_data.sql idempotently on Neon PostgreSQL."""
         schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
         seed_sql = SEED_PATH.read_text(encoding="utf-8")
         with self.connect() as conn:
@@ -73,93 +168,33 @@ class NeonDatabase:
             conn.commit()
         return self.sync_initial_operational_data()
 
+    def ensure_schema_bootstrapped(self) -> None:
+        """Idempotent fast startup check ensuring new tables exist on fresh Neon DBs."""
+        if not self.is_configured:
+            return
+        try:
+            with self.connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        to_regclass('public.visitor_sessions') IS NOT NULL AS has_visitors,
+                        to_regclass('public.site_customizations') IS NOT NULL AS has_custom,
+                        to_regclass('public.esp32_devices') IS NOT NULL AS has_esp32;
+                    """
+                )
+                row = cur.fetchone()
+            if not (row and row["has_visitors"] and row["has_custom"] and row["has_esp32"]):
+                logger.info("Bootstrapping Neon PostgreSQL schema & clean defaults...")
+                self.init_schema_and_seed()
+        except Exception as e:
+            logger.warning(f"Auto-bootstrap check failed: {e}")
+
     def sync_initial_operational_data(self) -> Dict[str, Any]:
-        """Ensures sensor_telemetry, weibull_predictions, and rag_documents have baseline rows."""
+        """Syncs only engineering RAG FMEA manuals — injects ZERO fake telemetry or fake pumps."""
         fmea_dir = BASE_DIR.parent.parent / "rag" / "kb" / "fmea"
         counts: Dict[str, int] = {}
         with self.connect() as conn:
             with conn.cursor() as cur:
-                # 1. Seed initial telemetry rows per pump if sensor_telemetry is empty
-                cur.execute("SELECT COUNT(*) AS cnt FROM sensor_telemetry;")
-                if cur.fetchone()["cnt"] == 0:
-                    cur.execute("SELECT id, current_status FROM pumps;")
-                    pumps = cur.fetchall()
-                    for p in pumps:
-                        pid = p["id"]
-                        st = p["current_status"]
-                        vib = 5.84 if st == "CRITICAL" else (4.62 if st == "WARNING" else 1.82)
-                        temp = 79.2 if st == "CRITICAL" else (67.8 if st == "WARNING" else 48.5)
-                        flow = 382.0 if st == "CRITICAL" else (410.0 if st == "WARNING" else 450.0)
-                        press = 6.85 if st == "CRITICAL" else (4.85 if st == "WARNING" else 5.20)
-                        curr = 31.4 if st == "CRITICAL" else (22.4 if st == "WARNING" else 18.2)
-                        for idx, mult in enumerate([0.82, 0.88, 0.93, 0.97, 1.0]):
-                            cur.execute(
-                                """
-                                INSERT INTO sensor_telemetry (
-                                    pump_id, recorded_at,
-                                    vibration_rms_x, vibration_rms_y, vibration_rms_z, vibration_rms_max, vibration_peak_g,
-                                    bearing_temp_c, motor_casing_temp_c, suction_pressure_bar, discharge_pressure_bar,
-                                    flow_rate_lpm, current_amp, voltage_volts, active_power_kw, frequency_hz, cavitation_index,
-                                    fft_spectrum_json
-                                ) VALUES (
-                                    %s, NOW() - (%s || ' hours')::interval,
-                                    %s, %s, %s, %s, %s,
-                                    %s, %s, %s, %s,
-                                    %s, %s, %s, %s, %s, %s,
-                                    %s::jsonb
-                                )
-                                """,
-                                (
-                                    pid,
-                                    (4 - idx) * 4,
-                                    round(vib * mult * 0.9, 3),
-                                    round(vib * mult * 0.95, 3),
-                                    round(vib * mult, 3),
-                                    round(vib * mult, 3),
-                                    round(vib * mult * 1.4, 3),
-                                    round(temp - (4 - idx) * 1.5, 2),
-                                    round(temp - (4 - idx) * 1.2, 2),
-                                    1.12 if st == "CRITICAL" else 1.45,
-                                    round(press, 3),
-                                    round(flow, 2),
-                                    round(curr, 2),
-                                    380.0,
-                                    round(curr * 0.58, 2),
-                                    54.2 if st == "CRITICAL" else 50.0,
-                                    0.72 if st == "CRITICAL" else 0.12,
-                                    json.dumps({"sensor_00": round(vib * mult, 2), "sensor_40": round(temp, 1)}),
-                                ),
-                            )
-
-                # 2. Seed initial Weibull predictions if empty
-                cur.execute("SELECT COUNT(*) AS cnt FROM weibull_predictions;")
-                if cur.fetchone()["cnt"] == 0:
-                    cur.execute("SELECT id, current_rul_hours, current_failure_mode, current_status FROM pumps;")
-                    for p in cur.fetchall():
-                        rul = int(p["current_rul_hours"] or 1850)
-                        prob24 = 0.88 if p["current_status"] == "CRITICAL" else (0.31 if p["current_status"] == "WARNING" else 0.02)
-                        prob7d = 0.96 if p["current_status"] == "CRITICAL" else (0.64 if p["current_status"] == "WARNING" else 0.06)
-                        cur.execute(
-                            """
-                            INSERT INTO weibull_predictions (
-                                pump_id, rul_estimated_hours, rul_lower_bound_hours, rul_upper_bound_hours,
-                                shape_parameter_beta, scale_parameter_eta, failure_probability_24h, failure_probability_7d,
-                                diagnosed_fault, top_shap_features
-                            ) VALUES (%s, %s, %s, %s, 2.400, 1850.00, %s, %s, %s, %s::jsonb)
-                            """,
-                            (
-                                p["id"],
-                                rul,
-                                max(4, int(rul * 0.85)),
-                                int(rul * 1.15),
-                                prob24,
-                                prob7d,
-                                p["current_failure_mode"] or "Nominal",
-                                json.dumps({"sensor_00": 0.42, "sensor_13": 0.31, "sensor_40": 0.27}),
-                            ),
-                        )
-
-                # 3. Sync FMEA docs into rag_documents
                 if fmea_dir.is_dir():
                     for md in sorted(fmea_dir.glob("*.md")):
                         slug = md.stem
@@ -177,14 +212,185 @@ class NeonDatabase:
                             (title[:250], slug, content, max(1, len(content) // 700)),
                         )
 
-                for tbl in ["pumps", "irrigation_sectors", "sensor_telemetry", "telemetry_alerts", "work_orders", "rag_documents", "field_crop_scans"]:
+                for tbl in [
+                    "users",
+                    "pumps",
+                    "irrigation_sectors",
+                    "sensor_telemetry",
+                    "telemetry_alerts",
+                    "work_orders",
+                    "rag_documents",
+                    "field_crop_scans",
+                    "visitor_sessions",
+                ]:
                     cur.execute(f"SELECT COUNT(*) AS cnt FROM {tbl};")
                     counts[tbl] = cur.fetchone()["cnt"]
             conn.commit()
         return counts
 
     # ------------------------------------------------------------------
-    # Query & Persistence Methods matching Frontend API Contracts
+    # Authentication & User Account Persistence
+    # ------------------------------------------------------------------
+    def _format_user_row(self, r: Dict[str, Any]) -> Dict[str, Any]:
+        role_name = r.get("role_name") or "RELIABILITY_ENGINEER"
+        perms = r.get("permissions_json") or {}
+        if role_name in ("SUPER_ADMIN", "OPERATIONS_ADMIN", "ADMIN"):
+            perms = {**perms, "canAccessAdmin": True}
+        return {
+            "id": str(r["id"]),
+            "email": r["email"],
+            "displayName": r["full_name"],
+            "name": r["full_name"],
+            "role": role_name,
+            "roleId": r.get("role_id"),
+            "isActive": bool(r.get("is_active", True)),
+            "isVerified": bool(r.get("is_verified", True)),
+            "planTier": r.get("plan_tier") or "FREE",
+            "billingStatus": r.get("billing_status") or "ACTIVE",
+            "monthlyPriceUsd": float(r.get("monthly_price_usd") or 0.0),
+            "nextBillingDate": r["next_billing_date"].isoformat() if r.get("next_billing_date") else None,
+            "permissions": perms,
+            "settings": r.get("user_settings_json") or {},
+            "notes": r.get("notes") or "",
+            "organizationId": r.get("assigned_sector_id") or "sector-delta-7",
+            "lastLoginAt": r["last_login_at"].isoformat() if r.get("last_login_at") else None,
+            "createdAt": r["created_at"].isoformat() if r.get("created_at") else None,
+        }
+
+    def authenticate_user(self, email: str, password: str) -> Optional[Dict[str, Any]]:
+        clean_email = (email or "").strip().lower()
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.*, r.name AS role_name, up.assigned_sector_id
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.role_id
+                LEFT JOIN user_profiles up ON up.user_id = u.id
+                WHERE LOWER(u.email) = %s;
+                """,
+                (clean_email,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            if not verify_password(password, row["password_hash"]):
+                return None
+            if not row.get("is_active", True):
+                raise PermissionError("Account is suspended by administrator.")
+            cur.execute("UPDATE users SET last_login_at = NOW(), updated_at = NOW() WHERE id = %s;", (row["id"],))
+            conn.commit()
+        return self._format_user_row(row)
+
+    def get_user_by_id(self, user_id: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.*, r.name AS role_name, up.assigned_sector_id
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.role_id
+                LEFT JOIN user_profiles up ON up.user_id = u.id
+                WHERE u.id = %s;
+                """,
+                (user_id,),
+            )
+            row = cur.fetchone()
+        return self._format_user_row(row) if row else None
+
+    def register_user(
+        self,
+        name: str,
+        email: str,
+        password: str,
+        role_name: str = "RELIABILITY_ENGINEER",
+        plan_tier: str = "FREE",
+        billing_status: str = "ACTIVE",
+        monthly_price_usd: float = 0.0,
+        permissions: Optional[Dict[str, Any]] = None,
+        user_settings: Optional[Dict[str, Any]] = None,
+        notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_email = (email or "").strip().lower()
+        pw_hash = hash_password(password)
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM roles WHERE name = %s;", (role_name,))
+            role_row = cur.fetchone()
+            role_id = role_row["id"] if role_row else 3
+
+            cur.execute("SELECT 1 FROM users WHERE LOWER(email) = %s;", (clean_email,))
+            if cur.fetchone():
+                raise ValueError("Email address is already registered.")
+
+            uid = str(uuid4())
+            perms_json = json.dumps(
+                permissions
+                or {
+                    "canControlPumps": role_name in ("SUPER_ADMIN", "OPERATIONS_ADMIN", "RELIABILITY_ENGINEER"),
+                    "canExportData": True,
+                    "canUseRAG": True,
+                    "canUseVision": True,
+                    "canEditThresholds": role_name in ("SUPER_ADMIN", "OPERATIONS_ADMIN"),
+                    "canAccessAdmin": role_name in ("SUPER_ADMIN", "OPERATIONS_ADMIN"),
+                    "maxPumps": 999 if role_name in ("SUPER_ADMIN", "OPERATIONS_ADMIN") else 20,
+                }
+            )
+            settings_json = json.dumps(
+                user_settings
+                or {"language": "en", "notifications": True, "theme": "living_intelligence", "refreshIntervalMs": 5000}
+            )
+            cur.execute(
+                """
+                INSERT INTO users (
+                    id, email, password_hash, full_name, role_id, is_active, is_verified,
+                    plan_tier, billing_status, monthly_price_usd, permissions_json, user_settings_json, notes
+                ) VALUES (%s, %s, %s, %s, %s, TRUE, TRUE, %s, %s, %s, %s::jsonb, %s::jsonb, %s)
+                RETURNING id;
+                """,
+                (
+                    uid,
+                    clean_email,
+                    pw_hash,
+                    name.strip(),
+                    role_id,
+                    plan_tier,
+                    billing_status,
+                    float(monthly_price_usd),
+                    perms_json,
+                    settings_json,
+                    notes,
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO user_profiles (user_id, job_title, assigned_sector_id)
+                VALUES (%s, %s, 'sector-delta-7')
+                ON CONFLICT (user_id) DO NOTHING;
+                """,
+                (uid, role_name.replace("_", " ").title()),
+            )
+            cur.execute(
+                "INSERT INTO user_notification_preferences (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING;",
+                (uid,),
+            )
+            conn.commit()
+        return self.get_user_by_id(uid)  # type: ignore
+
+    def update_user_profile(self, user_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            if updates.get("displayName") or updates.get("name"):
+                cur.execute(
+                    "UPDATE users SET full_name = %s, updated_at = NOW() WHERE id = %s;",
+                    ((updates.get("displayName") or updates.get("name"))[:150], user_id),
+                )
+            if isinstance(updates.get("settings"), dict):
+                cur.execute(
+                    "UPDATE users SET user_settings_json = COALESCE(user_settings_json, '{}'::jsonb) || %s::jsonb, updated_at = NOW() WHERE id = %s;",
+                    (json.dumps(updates["settings"]), user_id),
+                )
+            conn.commit()
+        return self.get_user_by_id(user_id)
+
+    # ------------------------------------------------------------------
+    # Fleet, Telemetry & Physical Rig Persistence (NO FAKE DEFAULTS)
     # ------------------------------------------------------------------
     def get_sectors(self) -> List[Dict[str, Any]]:
         with self.connect() as conn, conn.cursor() as cur:
@@ -205,9 +411,9 @@ class NeonDatabase:
                 "type": r["irrigation_type"],
                 "acreage": f"{int(float(r['area_hectares'])):,} Hectares",
                 "crops": r["target_crops"],
-                "pumpsCount": int(r["pumps_count"] or 6),
-                "nominalPressure": float(r["nominal_pressure_bar"]),
-                "nominalFlow": float(r["nominal_flow_lpm"]),
+                "pumpsCount": int(r["pumps_count"] or 0),
+                "nominalPressure": float(r["nominal_pressure_bar"] or 0.0),
+                "nominalFlow": float(r["nominal_flow_lpm"] or 0.0),
             }
             for r in rows
         ]
@@ -217,7 +423,7 @@ class NeonDatabase:
             SELECT p.*,
                 t.vibration_rms_max, t.bearing_temp_c, t.discharge_pressure_bar,
                 t.suction_pressure_bar, t.current_amp, t.flow_rate_lpm,
-                t.frequency_hz, t.active_power_kw,
+                t.frequency_hz, t.active_power_kw, t.fft_spectrum_json,
                 th.vibration_warning_mm_s, th.vibration_critical_mm_s,
                 th.temp_warning_c, th.temp_critical_c
             FROM pumps p
@@ -249,15 +455,15 @@ class NeonDatabase:
                 if not (s in r["id"].lower() or s in r["name"].lower() or s in r["model"].lower()):
                     continue
 
-            vib = float(r["vibration_rms_max"] or (5.84 if r["current_status"] == "CRITICAL" else 1.82))
-            temp = float(r["bearing_temp_c"] or (79.2 if r["current_status"] == "CRITICAL" else 48.5))
-            press = float(r["discharge_pressure_bar"] or 5.20)
-            suct = float(r["suction_pressure_bar"] or 1.45)
-            curr = float(r["current_amp"] or 18.2)
-            flow = float(r["flow_rate_lpm"] or float(r["rated_flow_lpm"]))
-            freq = float(r["frequency_hz"] or 50.0)
-            pwr = float(r["active_power_kw"] or 15.0)
-            eff = round(min(92.0, max(58.0, 88.0 - max(0.0, vib - 1.5) * 4.2)), 1)
+            vib = float(r["vibration_rms_max"]) if r.get("vibration_rms_max") is not None else 0.0
+            temp = float(r["bearing_temp_c"]) if r.get("bearing_temp_c") is not None else 0.0
+            press = float(r["discharge_pressure_bar"]) if r.get("discharge_pressure_bar") is not None else 0.0
+            suct = float(r["suction_pressure_bar"]) if r.get("suction_pressure_bar") is not None else 0.0
+            curr = float(r["current_amp"]) if r.get("current_amp") is not None else 0.0
+            flow = float(r["flow_rate_lpm"]) if r.get("flow_rate_lpm") is not None else 0.0
+            freq = float(r["frequency_hz"]) if r.get("frequency_hz") is not None else 0.0
+            pwr = float(r["active_power_kw"]) if r.get("active_power_kw") is not None else 0.0
+            raw_json = r.get("fft_spectrum_json") or {}
 
             out.append({
                 "id": r["id"],
@@ -266,38 +472,42 @@ class NeonDatabase:
                 "model": r["model"],
                 "serial": r["serial_number"],
                 "status": r["current_status"],
-                "healthScore": int(r["current_health_score"] or 90),
-                "rulHours": int(r["current_rul_hours"] or 1420),
-                "rulWindow": r["current_rul_window"] or "Nominal operating window",
+                "healthScore": int(r["current_health_score"] if r.get("current_health_score") is not None else 100),
+                "rulHours": int(r["current_rul_hours"] if r.get("current_rul_hours") is not None else 1850),
+                "rulWindow": r["current_rul_window"] or "Live telemetry streaming",
                 "failureMode": r["current_failure_mode"] or "Nominal Operation",
                 "urgency": r["urgency_level"] or "NORMAL",
-                "lastSync": r["last_sync_at"].isoformat() if r["last_sync_at"] else "Just now",
+                "lastSync": r["last_sync_at"].isoformat() if r["last_sync_at"] else "",
                 "metrics": {
-                    "vibrationRms": round(vib, 2),
+                    "vibrationRms": round(vib, 3),
+                    "couplingVibrationRms": round(float(raw_json.get("sensor_13", 0.0)), 3),
                     "casingTemp": round(temp, 1),
                     "dischargePressure": round(press, 2),
                     "suctionPressure": round(suct, 2),
-                    "motorCurrent": round(curr, 1),
-                    "flowRate": round(flow, 1),
+                    "motorCurrent": round(curr, 2),
+                    "flowRate": round(flow, 2),
                     "frequencyHz": round(freq, 1),
-                    "powerKw": round(pwr, 1),
-                    "efficiencyPercent": eff,
+                    "powerKw": round(pwr, 3),
+                    "soilMoisturePct": raw_json.get("soil_moisture_pct"),
+                    "airTempC": raw_json.get("air_temp_c"),
+                    "airHumidityPct": raw_json.get("air_humidity_pct"),
+                    "isRaining": raw_json.get("is_raining"),
                 },
                 "thresholds": {
                     "vibrationWarning": float(r["vibration_warning_mm_s"] or 4.5),
                     "vibrationCritical": float(r["vibration_critical_mm_s"] or 7.1),
                     "tempWarning": float(r["temp_warning_c"] or 75.0),
-                    "tempCritical": float(r["temp_critical_c"] or 88.0),
+                    "tempCritical": float(r["temp_critical_c"] or 90.0),
                     "pressureMax": 7.5,
                     "currentMax": 30.0,
                 },
                 "installationDate": str(r["commissioning_date"]),
-                "cumulativeRuntimeHours": 6420 if r["id"] == "P-04" else 3850,
-                "technicianNotes": r["current_failure_mode"] or "Operating within nominal ISO 10816 envelope.",
+                "cumulativeRuntimeHours": 0,
+                "technicianNotes": r["current_failure_mode"] or "Live physical rig telemetry.",
             })
         return out
 
-    def get_pump_telemetry(self, pump_id: str, limit: int = 24) -> List[Dict[str, Any]]:
+    def get_pump_telemetry(self, pump_id: str, limit: int = 36) -> List[Dict[str, Any]]:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
@@ -312,7 +522,8 @@ class NeonDatabase:
             rows = list(reversed(cur.fetchall()))
         return [
             {
-                "time": r["recorded_at"].strftime("%H:%M") if r["recorded_at"] else "00:00",
+                "time": r["recorded_at"].strftime("%H:%M:%S") if r["recorded_at"] else "",
+                "timestamp": r["recorded_at"].isoformat() if r["recorded_at"] else "",
                 "vibration": float(r["vibration_rms_max"]),
                 "temp": float(r["bearing_temp_c"]),
                 "pressure": float(r["discharge_pressure_bar"]),
@@ -344,13 +555,13 @@ class NeonDatabase:
                 "pump_id": pump_id,
                 "timestamp": r["recorded_at"],
                 "sensor_00": float(raw.get("sensor_00", r["vibration_rms_max"])),
-                "sensor_04": float(raw.get("sensor_04", 634.0)),
+                "sensor_04": float(raw.get("sensor_04", 2500.0)),
                 "sensor_05": float(raw.get("sensor_05", r["current_amp"])),
                 "sensor_11": float(raw.get("sensor_11", r["current_amp"])),
                 "sensor_13": float(raw.get("sensor_13", r["vibration_rms_max"])),
                 "sensor_28": float(raw.get("sensor_28", r["flow_rate_lpm"])),
                 "sensor_40": float(raw.get("sensor_40", r["bearing_temp_c"])),
-                "sensor_48": float(raw.get("sensor_48", r["discharge_pressure_bar"])),
+                "sensor_48": raw.get("sensor_48"),
             })
         return buffer_rows
 
@@ -359,15 +570,26 @@ class NeonDatabase:
         pump_id: str,
         readings: Dict[str, Any],
         pred: Optional[Dict[str, Any]] = None,
+        device_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
-        vib = float(readings.get("sensor_00", 1.5))
-        temp = float(readings.get("sensor_40", 48.0))
-        curr = float(readings.get("sensor_05", 18.0))
-        flow = float(readings.get("sensor_28", 400.0))
-        press = float(readings.get("sensor_48") or 5.2)
+        vib = float(readings.get("sensor_00") or 0.0)
+        temp = float(readings.get("sensor_40") or 0.0)
+        curr = float(readings.get("sensor_05") or 0.0)
+        flow = float(readings.get("sensor_28") or 0.0)
+        press = float(readings.get("sensor_48") or 0.0)
+        is_proto = str(readings.get("mode", "prototype")).lower() == "prototype"
+        volts = 12.0 if is_proto else 380.0
+        power_kw = round((volts * curr) / 1000.0, 3)
 
         with self.connect() as conn, conn.cursor() as cur:
-            # Ensure pump row exists so FK never fails for prototype/test pumps
+            # Ensure base sector exists
+            cur.execute(
+                """
+                INSERT INTO irrigation_sectors (id, name, irrigation_type, area_hectares, target_crops, nominal_pressure_bar, nominal_flow_lpm)
+                VALUES ('sector-delta-7', 'Primary Live Rig Sector', 'ESP32 Edge Telemetry Rig', 0.00, 'Live Crop & Pump Rig', 0.00, 0.00)
+                ON CONFLICT (id) DO NOTHING;
+                """
+            )
             cur.execute("SELECT 1 FROM pumps WHERE id = %s;", (pump_id,))
             if not cur.fetchone():
                 cur.execute(
@@ -376,10 +598,19 @@ class NeonDatabase:
                         id, name, sector_id, model, serial_number, rated_power_kw, rated_speed_rpm,
                         rated_flow_lpm, rated_head_meters, commissioning_date, current_status, current_health_score
                     ) VALUES (
-                        %s, %s, 'sector-delta-7', 'ESP32 Benchtop / Field Rig', %s, 15.0, 2900, 450.0, 45.0, CURRENT_DATE, 'HEALTHY', 100
+                        %s, %s, 'sector-delta-7', %s, %s, %s, %s, %s, %s, CURRENT_DATE, 'HEALTHY', 100
                     ) ON CONFLICT (id) DO NOTHING;
                     """,
-                    (pump_id, f"Pump {pump_id} (Edge Gateway)", f"SN-{pump_id}"),
+                    (
+                        pump_id,
+                        f"Pump {pump_id} (Live ESP32 Rig)" if is_proto else f"Pump {pump_id}",
+                        "AD20P-1230C 12V DC + ESP32" if is_proto else "Centrifugal Irrigation Pump",
+                        f"SN-{pump_id}",
+                        0.01 if is_proto else 15.0,
+                        2500 if is_proto else 2900,
+                        4.0 if is_proto else 450.0,
+                        3.0 if is_proto else 45.0,
+                    ),
                 )
 
             cur.execute(
@@ -401,8 +632,8 @@ class NeonDatabase:
                 (
                     pump_id,
                     round(vib * 0.9, 3), round(vib * 0.95, 3), round(vib, 3), round(vib, 3), round(vib * 1.4, 3),
-                    round(temp, 2), round(temp, 2), 1.2, round(press, 3),
-                    round(flow, 2), round(curr, 2), 380.0, round(curr * 0.58, 2), 50.0, 0.25 if vib < 4.5 else 0.78,
+                    round(temp, 2), round(temp, 2), 0.0, round(press, 3),
+                    round(flow, 3), round(curr, 3), volts, power_kw, 0.0 if is_proto else 50.0, 0.0,
                     json.dumps(readings, default=str),
                 ),
             )
@@ -413,7 +644,9 @@ class NeonDatabase:
                 health = int(round(float(pred.get("health_index_pct", 100.0))))
                 rul = int(pred.get("rul_hours") or 1850)
                 summary = pred.get("attribution_summary") or {}
-                failure_mode = summary.get("hypothesis_title") or "Nominal Operation"
+                failure_mode = summary.get("hypothesis_title") or (
+                    "Warming up live telemetry buffer" if st == "INITIALIZING" else "Nominal Live Operation"
+                )
 
                 cur.execute(
                     """
@@ -449,6 +682,31 @@ class NeonDatabase:
                         json.dumps(pred.get("sensor_contributions_pct") or {}),
                     ),
                 )
+
+            if device_meta:
+                dev_id = str(device_meta.get("device_id") or f"esp32-{pump_id}")[:80]
+                cur.execute(
+                    """
+                    INSERT INTO esp32_devices (device_id, pump_id, firmware_version, last_rssi, last_ip, packets_received, last_payload_json, last_seen_at)
+                    VALUES (%s, %s, %s, %s, %s, 1, %s::jsonb, NOW())
+                    ON CONFLICT (device_id) DO UPDATE SET
+                        pump_id = EXCLUDED.pump_id,
+                        firmware_version = EXCLUDED.firmware_version,
+                        last_rssi = EXCLUDED.last_rssi,
+                        last_ip = EXCLUDED.last_ip,
+                        packets_received = esp32_devices.packets_received + 1,
+                        last_payload_json = EXCLUDED.last_payload_json,
+                        last_seen_at = NOW();
+                    """,
+                    (
+                        dev_id,
+                        pump_id,
+                        str(device_meta.get("firmware_version") or "esp32")[:80],
+                        device_meta.get("rssi"),
+                        str(device_meta.get("ip") or "")[:64],
+                        json.dumps(readings, default=str),
+                    ),
+                )
             conn.commit()
 
     def get_alerts(self, status_filter: str = "ALL", limit: int = 20) -> Dict[str, Any]:
@@ -477,19 +735,18 @@ class NeonDatabase:
                 "sectorId": r.get("sector_id") or "sector-delta-7",
                 "severity": r["severity"],
                 "status": st,
-                "timestamp": r["created_at"].isoformat() if r["created_at"] else "Just now",
+                "timestamp": r["created_at"].isoformat() if r["created_at"] else "",
                 "title": r["title"],
+                "summary": r["description"],
                 "finding": r["description"],
-                "prescribedAction": f"Value {float(r['triggered_value']):.2f} {r['unit']} breached limit {float(r['threshold_limit']):.2f} {r['unit']}.",
-                "technicianDispatched": "Tariq Mansour",
-                "eta": "30 Mins" if r["severity"] == "CRITICAL" else "2 Hours",
+                "prescribedAction": f"Value {float(r['triggered_value']):.2f} {r['unit']} vs limit {float(r['threshold_limit']):.2f} {r['unit']}.",
             })
 
         unread = sum(1 for a in alerts if a["status"] == "UNREAD")
         return {"alerts": alerts, "total": len(alerts), "unreadCount": unread}
 
     def create_alert(self, pump_id: str, severity: str, title: str, description: str, value: float, limit: float, unit: str) -> str:
-        alert_id = f"ALT-{int(datetime.now(timezone.utc).timestamp()) % 100000}"
+        alert_id = f"ALT-{int(datetime.now(timezone.utc).timestamp()) % 100000}-{secrets.token_hex(2)}"
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
@@ -553,11 +810,11 @@ class NeonDatabase:
                 "description": r["description"],
                 "priority": priority_to_ui.get(r["priority"], r["priority"]),
                 "status": ui_status,
-                "assignedTechnician": r["assignee_name"] or "Tariq Mansour",
+                "assignedTechnician": r["assignee_name"] or "Unassigned",
                 "estimatedDowntimeHours": float(r["estimated_hours"] or 2.0),
                 "targetCompletion": r["due_date"].strftime("%Y-%m-%d %H:%M") if r["due_date"] else "Within 48h",
-                "spareParts": ["SKF Bearing Kit", "Mechanical Seal Kit"],
-                "safetyRequirements": " | ".join(loto_steps[:2]) if loto_steps else "Standard LOTO Protocol on Main MCC Breaker",
+                "spareParts": [],
+                "safetyRequirements": " | ".join(loto_steps[:2]) if loto_steps else "Standard LOTO Protocol",
                 "lotoSteps": loto_steps,
                 "createdAt": r["created_at"].isoformat() if r["created_at"] else "",
             })
@@ -573,9 +830,28 @@ class NeonDatabase:
         title = payload.get("title", "Scheduled Maintenance")
         desc = payload.get("description") or payload.get("safetyRequirements") or title
         est_hours = float(payload.get("estimatedDowntimeHours", 2.0))
-        loto_steps = payload.get("lotoSteps") or [payload.get("safetyRequirements") or "Isolate MCC breaker and apply LOTO padlock."]
+        loto_steps = payload.get("lotoSteps") or [payload.get("safetyRequirements") or "Isolate power feed and apply LOTO padlock."]
 
         with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM pumps WHERE id = %s;", (pump_id,))
+            if not cur.fetchone():
+                cur.execute(
+                    """
+                    INSERT INTO irrigation_sectors (id, name, irrigation_type, area_hectares, target_crops, nominal_pressure_bar, nominal_flow_lpm)
+                    VALUES ('sector-delta-7', 'Primary Live Rig Sector', 'ESP32 Edge Telemetry Rig', 0.00, 'Live Crop & Pump Rig', 0.00, 0.00)
+                    ON CONFLICT (id) DO NOTHING;
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO pumps (
+                        id, name, sector_id, model, serial_number, rated_power_kw, rated_speed_rpm,
+                        rated_flow_lpm, rated_head_meters, commissioning_date, current_status, current_health_score
+                    ) VALUES (%s, %s, 'sector-delta-7', 'ESP32 Rig', %s, 0.01, 2500, 4.0, 3.0, CURRENT_DATE, 'HEALTHY', 100)
+                    ON CONFLICT (id) DO NOTHING;
+                    """,
+                    (pump_id, f"Pump {pump_id}", f"SN-{pump_id}"),
+                )
             cur.execute(
                 """
                 INSERT INTO work_orders (id, pump_id, title, description, priority, status, due_date, estimated_hours)
@@ -601,7 +877,7 @@ class NeonDatabase:
             "title": title,
             "priority": ui_prio,
             "status": ui_status,
-            "assignedTechnician": payload.get("assignedTechnician", "Tariq Mansour"),
+            "assignedTechnician": payload.get("assignedTechnician", "Unassigned"),
             "estimatedDowntimeHours": est_hours,
             "targetCompletion": payload.get("targetCompletion", "Within 48h"),
             "spareParts": payload.get("spareParts") or [],
@@ -708,6 +984,20 @@ class NeonDatabase:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
+                INSERT INTO irrigation_sectors (id, name, irrigation_type, area_hectares, target_crops, nominal_pressure_bar, nominal_flow_lpm)
+                VALUES (%s, 'Primary Live Rig Sector', 'ESP32 Edge Telemetry Rig', 0.00, 'Live Crop & Pump Rig', 0.00, 0.00)
+                ON CONFLICT (id) DO NOTHING;
+                """,
+                (sector_id,),
+            )
+            cur.execute("SELECT 1 FROM pumps WHERE id = %s;", (pump_id,))
+            if not cur.fetchone():
+                pump_id_to_save = None
+            else:
+                pump_id_to_save = pump_id
+
+            cur.execute(
+                """
                 INSERT INTO field_crop_scans (
                     id, sector_id, associated_pump_id, image_url, primary_diagnosis,
                     confidence_score, severity_level, water_stress_correlation, detections_json
@@ -717,7 +1007,7 @@ class NeonDatabase:
                 (
                     scan_id,
                     sector_id,
-                    pump_id,
+                    pump_id_to_save,
                     scan.get("imageRef", "browser-upload://live-capture"),
                     str(top.get("label") or scan.get("title") or "Crop Scan")[:100],
                     conf,
@@ -753,6 +1043,692 @@ class NeonDatabase:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # First-Party Visitor, Cookie, Referrer & Page-Dwell Analytics
+    # ------------------------------------------------------------------
+    def track_visitor_event(
+        self,
+        payload: Dict[str, Any],
+        client_ip: str = "",
+        user_agent: str = "",
+    ) -> Dict[str, Any]:
+        cookie_id = str(payload.get("visitor_cookie_id") or f"vid_{uuid4().hex[:16]}")[:120]
+        session_id = payload.get("session_id")
+        user_id = payload.get("user_id")
+        event_type = str(payload.get("event_type") or "pageview")[:30]
+        page_path = str(payload.get("page_path") or "/")[:255]
+        page_title = str(payload.get("page_title") or "")[:200]
+        referrer_raw = (payload.get("referrer") or "")[:1000]
+        utm_source = (payload.get("utm_source") or "")[:120]
+        utm_medium = (payload.get("utm_medium") or "")[:120]
+        utm_campaign = (payload.get("utm_campaign") or "")[:120]
+        duration_sec = max(0, int(payload.get("duration_seconds") or 0))
+        action_name = (payload.get("action_name") or "")[:150] or None
+        action_meta = payload.get("action_meta") or {}
+        ua_info = parse_user_agent(user_agent)
+        ref_source = classify_referrer(referrer_raw, utm_source)
+        cookies_snapshot = payload.get("cookies") or {}
+        consent = str(payload.get("cookie_consent") or "accepted")[:30]
+        lang = str(payload.get("language") or "en")[:20]
+        screen_res = str(payload.get("screen_resolution") or "")[:32]
+
+        with self.connect() as conn, conn.cursor() as cur:
+            # Find or create visitor_session
+            resolved_session_id = None
+            if session_id:
+                cur.execute("SELECT id, user_id FROM visitor_sessions WHERE id::text = %s;", (str(session_id),))
+                row = cur.fetchone()
+                if row:
+                    resolved_session_id = str(row["id"])
+
+            if not resolved_session_id:
+                resolved_session_id = str(uuid4())
+                cur.execute(
+                    """
+                    INSERT INTO visitor_sessions (
+                        id, visitor_cookie_id, user_id, entry_path, referrer_raw, referrer_source,
+                        utm_source, utm_medium, utm_campaign, ip_address, user_agent,
+                        device_type, browser, os, language, screen_resolution,
+                        cookie_consent, cookies_snapshot_json, total_duration_sec, page_count
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s::jsonb, 0, 0
+                    );
+                    """,
+                    (
+                        resolved_session_id, cookie_id, user_id, page_path, referrer_raw, ref_source,
+                        utm_source or None, utm_medium or None, utm_campaign or None,
+                        client_ip[:64], user_agent[:600],
+                        ua_info["device_type"], ua_info["browser"], ua_info["os"],
+                        lang, screen_res, consent, json.dumps(cookies_snapshot),
+                    ),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE visitor_sessions
+                    SET user_id = COALESCE(%s, user_id),
+                        cookie_consent = %s,
+                        cookies_snapshot_json = COALESCE(cookies_snapshot_json, '{}'::jsonb) || %s::jsonb,
+                        total_duration_sec = total_duration_sec + %s,
+                        page_count = page_count + %s,
+                        last_seen_at = NOW()
+                    WHERE id = %s;
+                    """,
+                    (
+                        user_id,
+                        consent,
+                        json.dumps(cookies_snapshot),
+                        duration_sec if event_type == "leave" else 0,
+                        1 if event_type == "pageview" else 0,
+                        resolved_session_id,
+                    ),
+                )
+
+            if event_type == "leave":
+                # Update duration of the most recent matching pageview row for this session+path
+                cur.execute(
+                    """
+                    WITH target AS (
+                        SELECT id FROM visitor_page_events
+                        WHERE session_id = %s AND page_path = %s AND event_type = 'pageview'
+                        ORDER BY entered_at DESC LIMIT 1
+                    )
+                    UPDATE visitor_page_events e
+                    SET duration_seconds = GREATEST(e.duration_seconds, %s), left_at = NOW()
+                    FROM target WHERE e.id = target.id;
+                    """,
+                    (resolved_session_id, page_path, duration_sec),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO visitor_page_events (
+                        session_id, visitor_cookie_id, user_id, event_type, page_path,
+                        page_title, action_name, action_meta_json, duration_seconds
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s);
+                    """,
+                    (
+                        resolved_session_id,
+                        cookie_id,
+                        user_id,
+                        event_type,
+                        page_path,
+                        page_title,
+                        action_name,
+                        json.dumps(action_meta),
+                        duration_sec,
+                    ),
+                )
+                if event_type == "pageview":
+                    cur.execute(
+                        "UPDATE visitor_sessions SET page_count = page_count + 1, last_seen_at = NOW() WHERE id = %s;",
+                        (resolved_session_id,),
+                    ) if not session_id else None
+            conn.commit()
+        return {"session_id": resolved_session_id, "visitor_cookie_id": cookie_id, "referrer_source": ref_source}
+
+    # ------------------------------------------------------------------
+    # Admin Dashboard Endpoints Data Layer
+    # ------------------------------------------------------------------
+    def get_site_customizations(self) -> Dict[str, Any]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM site_customizations WHERE id = 1;")
+            r = cur.fetchone()
+        if not r:
+            return {
+                "siteTitle": "AgriPulse",
+                "siteTagline": "Living Intelligence for Smart Irrigation",
+                "primaryColor": "#173F35",
+                "accentColor": "#C7F36B",
+                "bannerEnabled": False,
+                "bannerText": "",
+                "bannerType": "INFO",
+                "maintenanceMode": False,
+                "allowPublicSignup": True,
+                "showDemoLogin": False,
+                "enableCookieTracker": True,
+                "cookieBannerEnabled": True,
+                "cookieBannerText": "AgriPulse uses first-party cookies & analytics to secure sessions, measure engagement across pages, and optimize live telemetry.",
+                "enableAICopilot": True,
+                "enableFieldVision": True,
+                "enableWorkOrders": True,
+                "enableLiveControls": True,
+                "defaultLanguage": "en",
+                "supportEmail": "admin@agripulse.ai",
+                "footerText": "AgriPulse Cyber-Physical Platform — Live Telemetry",
+            }
+        return {
+            "siteTitle": r["site_title"],
+            "siteTagline": r["site_tagline"],
+            "primaryColor": r["primary_color"],
+            "accentColor": r["accent_color"],
+            "bannerEnabled": bool(r["banner_enabled"]),
+            "bannerText": r["banner_text"] or "",
+            "bannerType": r["banner_type"] or "INFO",
+            "maintenanceMode": bool(r["maintenance_mode"]),
+            "allowPublicSignup": bool(r["allow_public_signup"]),
+            "showDemoLogin": bool(r["show_demo_login"]),
+            "enableCookieTracker": bool(r["enable_cookie_tracker"]),
+            "cookieBannerEnabled": bool(r["cookie_banner_enabled"]),
+            "cookieBannerText": r["cookie_banner_text"] or "",
+            "enableAICopilot": bool(r["enable_ai_copilot"]),
+            "enableFieldVision": bool(r["enable_field_vision"]),
+            "enableWorkOrders": bool(r["enable_work_orders"]),
+            "enableLiveControls": bool(r["enable_live_controls"]),
+            "defaultLanguage": r["default_language"] or "en",
+            "supportEmail": r["support_email"] or "admin@agripulse.ai",
+            "footerText": r["footer_text"] or "",
+            "customConfig": r.get("custom_config_json") or {},
+        }
+
+    def update_site_customizations(self, updates: Dict[str, Any], admin_id: Optional[str] = None) -> Dict[str, Any]:
+        col_map = {
+            "siteTitle": "site_title",
+            "siteTagline": "site_tagline",
+            "primaryColor": "primary_color",
+            "accentColor": "accent_color",
+            "bannerEnabled": "banner_enabled",
+            "bannerText": "banner_text",
+            "bannerType": "banner_type",
+            "maintenanceMode": "maintenance_mode",
+            "allowPublicSignup": "allow_public_signup",
+            "showDemoLogin": "show_demo_login",
+            "enableCookieTracker": "enable_cookie_tracker",
+            "cookieBannerEnabled": "cookie_banner_enabled",
+            "cookieBannerText": "cookie_banner_text",
+            "enableAICopilot": "enable_ai_copilot",
+            "enableFieldVision": "enable_field_vision",
+            "enableWorkOrders": "enable_work_orders",
+            "enableLiveControls": "enable_live_controls",
+            "defaultLanguage": "default_language",
+            "supportEmail": "support_email",
+            "footerText": "footer_text",
+        }
+        clauses, params = [], []
+        for k, v in updates.items():
+            if k in col_map and v is not None:
+                clauses.append(f"{col_map[k]} = %s")
+                params.append(v)
+            elif k == "customConfig" and isinstance(v, dict):
+                clauses.append("custom_config_json = %s::jsonb")
+                params.append(json.dumps(v))
+        if clauses:
+            with self.connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE site_customizations SET {', '.join(clauses)}, updated_at = NOW() WHERE id = 1;",
+                    params,
+                )
+                conn.commit()
+            self.write_audit_log(admin_id, "UPDATE_CUSTOMIZATIONS", "site_customizations", "1", updates)
+        return self.get_site_customizations()
+
+    def get_ui_nav_items(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM ui_navigation_items ORDER BY sort_order ASC;")
+            rows = cur.fetchall()
+        return [
+            {
+                "id": r["id"],
+                "titleAr": r["title_ar"],
+                "titleEn": r["title_en"],
+                "routePath": r["route_path"],
+                "iconName": r["icon_name"],
+                "sortOrder": int(r["sort_order"]),
+                "isVisible": bool(r["is_visible"]),
+                "requiredRole": r["required_role"],
+            }
+            for r in rows
+        ]
+
+    def update_ui_nav_item(self, item_id: str, updates: Dict[str, Any], admin_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            clauses, params = [], []
+            if "isVisible" in updates:
+                clauses.append("is_visible = %s")
+                params.append(bool(updates["isVisible"]))
+            if "titleEn" in updates:
+                clauses.append("title_en = %s")
+                params.append(str(updates["titleEn"])[:100])
+            if "titleAr" in updates:
+                clauses.append("title_ar = %s")
+                params.append(str(updates["titleAr"])[:100])
+            if clauses:
+                params.append(item_id)
+                cur.execute(f"UPDATE ui_navigation_items SET {', '.join(clauses)}, updated_at = NOW() WHERE id = %s;", params)
+                conn.commit()
+                self.write_audit_log(admin_id, "UPDATE_NAV_ITEM", "ui_navigation_items", item_id, updates)
+        return self.get_ui_nav_items()
+
+    def admin_get_analytics_summary(self) -> Dict[str, Any]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT visitor_cookie_id) AS unique_cookies,
+                    COUNT(*) AS total_sessions,
+                    COUNT(*) FILTER (WHERE last_seen_at >= NOW() - INTERVAL '5 minutes') AS active_now,
+                    COUNT(*) FILTER (WHERE user_id IS NULL) AS anonymous_sessions,
+                    COUNT(*) FILTER (WHERE user_id IS NOT NULL) AS authenticated_sessions,
+                    COALESCE(SUM(page_count), 0) AS total_pageviews,
+                    COALESCE(ROUND(AVG(NULLIF(total_duration_sec, 0))), 0) AS avg_session_duration_sec
+                FROM visitor_sessions;
+                """
+            )
+            kpis = cur.fetchone()
+
+            cur.execute(
+                """
+                SELECT referrer_source AS source, COUNT(*) AS sessions,
+                       COUNT(DISTINCT visitor_cookie_id) AS unique_visitors,
+                       COALESCE(ROUND(AVG(total_duration_sec)), 0) AS avg_duration_sec
+                FROM visitor_sessions
+                GROUP BY referrer_source
+                ORDER BY sessions DESC;
+                """
+            )
+            sources = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT page_path AS path,
+                       COUNT(*) FILTER (WHERE event_type = 'pageview') AS views,
+                       COUNT(DISTINCT visitor_cookie_id) AS unique_visitors,
+                       COALESCE(ROUND(AVG(NULLIF(duration_seconds, 0))), 0) AS avg_dwell_sec
+                FROM visitor_page_events
+                GROUP BY page_path
+                ORDER BY views DESC
+                LIMIT 25;
+                """
+            )
+            top_pages = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT vs.*, u.email AS user_email, u.full_name AS user_name
+                FROM visitor_sessions vs
+                LEFT JOIN users u ON u.id = vs.user_id
+                ORDER BY vs.last_seen_at DESC
+                LIMIT 80;
+                """
+            )
+            sessions = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_users,
+                    COUNT(*) FILTER (WHERE is_active) AS active_users,
+                    COUNT(*) FILTER (WHERE billing_status IN ('PAID', 'ACTIVE') AND monthly_price_usd > 0) AS paying_accounts,
+                    COALESCE(SUM(monthly_price_usd) FILTER (WHERE billing_status IN ('PAID', 'ACTIVE')), 0) AS mrr_usd
+                FROM users;
+                """
+            )
+            user_kpis = cur.fetchone()
+
+            cur.execute("SELECT COALESCE(SUM(amount_usd), 0) AS total_collected FROM billing_transactions WHERE status = 'PAID';")
+            rev_row = cur.fetchone()
+
+            cur.execute("SELECT COALESCE(SUM(packets_received), 0) AS total_packets, COUNT(*) AS active_rigs FROM esp32_devices;")
+            hw_row = cur.fetchone()
+
+        return {
+            "kpis": {
+                "uniqueCookies": int(kpis["unique_cookies"] or 0),
+                "totalSessions": int(kpis["total_sessions"] or 0),
+                "activeNow": int(kpis["active_now"] or 0),
+                "anonymousSessions": int(kpis["anonymous_sessions"] or 0),
+                "authenticatedSessions": int(kpis["authenticated_sessions"] or 0),
+                "totalPageviews": int(kpis["total_pageviews"] or 0),
+                "avgSessionDurationSec": int(kpis["avg_session_duration_sec"] or 0),
+                "totalUsers": int(user_kpis["total_users"] or 0),
+                "activeUsers": int(user_kpis["active_users"] or 0),
+                "payingAccounts": int(user_kpis["paying_accounts"] or 0),
+                "mrrUsd": float(user_kpis["mrr_usd"] or 0.0),
+                "totalRevenueUsd": float(rev_row["total_collected"] or 0.0),
+                "esp32Packets": int(hw_row["total_packets"] or 0),
+                "esp32Rigs": int(hw_row["active_rigs"] or 0),
+            },
+            "trafficSources": [
+                {
+                    "source": s["source"],
+                    "sessions": int(s["sessions"]),
+                    "uniqueVisitors": int(s["unique_visitors"]),
+                    "avgDurationSec": int(s["avg_duration_sec"] or 0),
+                }
+                for s in sources
+            ],
+            "topPages": [
+                {
+                    "path": p["path"],
+                    "views": int(p["views"]),
+                    "uniqueVisitors": int(p["unique_visitors"]),
+                    "avgDwellSec": int(p["avg_dwell_sec"] or 0),
+                }
+                for p in top_pages
+            ],
+            "recentSessions": [
+                {
+                    "id": str(s["id"]),
+                    "cookieId": s["visitor_cookie_id"],
+                    "userId": str(s["user_id"]) if s.get("user_id") else None,
+                    "userEmail": s.get("user_email"),
+                    "userName": s.get("user_name"),
+                    "entryPath": s["entry_path"],
+                    "referrerSource": s["referrer_source"],
+                    "referrerRaw": s.get("referrer_raw") or "",
+                    "utmSource": s.get("utm_source"),
+                    "utmMedium": s.get("utm_medium"),
+                    "utmCampaign": s.get("utm_campaign"),
+                    "ipAddress": s.get("ip_address") or "",
+                    "deviceType": s.get("device_type") or "Desktop",
+                    "browser": s.get("browser") or "Unknown",
+                    "os": s.get("os") or "Unknown",
+                    "language": s.get("language") or "en",
+                    "screenResolution": s.get("screen_resolution") or "",
+                    "cookieConsent": s.get("cookie_consent") or "accepted",
+                    "cookiesSnapshot": s.get("cookies_snapshot_json") or {},
+                    "totalDurationSec": int(s.get("total_duration_sec") or 0),
+                    "pageCount": int(s.get("page_count") or 0),
+                    "startedAt": s["started_at"].isoformat() if s.get("started_at") else "",
+                    "lastSeenAt": s["last_seen_at"].isoformat() if s.get("last_seen_at") else "",
+                }
+                for s in sessions
+            ],
+        }
+
+    def admin_get_session_timeline(self, session_id: str) -> Dict[str, Any]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT vs.*, u.email AS user_email, u.full_name AS user_name
+                FROM visitor_sessions vs
+                LEFT JOIN users u ON u.id = vs.user_id
+                WHERE vs.id::text = %s;
+                """,
+                (session_id,),
+            )
+            sess = cur.fetchone()
+            if not sess:
+                return {"session": None, "events": []}
+            cur.execute(
+                """
+                SELECT id, event_type, page_path, page_title, action_name, action_meta_json,
+                       duration_seconds, entered_at, left_at
+                FROM visitor_page_events
+                WHERE session_id::text = %s
+                ORDER BY entered_at ASC;
+                """,
+                (session_id,),
+            )
+            events = cur.fetchall()
+        return {
+            "session": {
+                "id": str(sess["id"]),
+                "cookieId": sess["visitor_cookie_id"],
+                "userEmail": sess.get("user_email"),
+                "userName": sess.get("user_name"),
+                "referrerSource": sess["referrer_source"],
+                "referrerRaw": sess.get("referrer_raw") or "",
+                "deviceType": sess.get("device_type"),
+                "browser": sess.get("browser"),
+                "os": sess.get("os"),
+                "ipAddress": sess.get("ip_address") or "",
+                "cookiesSnapshot": sess.get("cookies_snapshot_json") or {},
+                "totalDurationSec": int(sess.get("total_duration_sec") or 0),
+                "startedAt": sess["started_at"].isoformat() if sess.get("started_at") else "",
+                "lastSeenAt": sess["last_seen_at"].isoformat() if sess.get("last_seen_at") else "",
+            },
+            "events": [
+                {
+                    "id": e["id"],
+                    "eventType": e["event_type"],
+                    "pagePath": e["page_path"],
+                    "pageTitle": e.get("page_title") or "",
+                    "actionName": e.get("action_name"),
+                    "actionMeta": e.get("action_meta_json") or {},
+                    "durationSeconds": int(e.get("duration_seconds") or 0),
+                    "enteredAt": e["entered_at"].isoformat() if e.get("entered_at") else "",
+                    "leftAt": e["left_at"].isoformat() if e.get("left_at") else None,
+                }
+                for e in events
+            ],
+        }
+
+    def admin_list_users(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.*, r.name AS role_name, up.assigned_sector_id
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.role_id
+                LEFT JOIN user_profiles up ON up.user_id = u.id
+                ORDER BY u.created_at DESC;
+                """
+            )
+            rows = cur.fetchall()
+        return [self._format_user_row(r) for r in rows]
+
+    def admin_update_user(self, user_id: str, updates: Dict[str, Any], admin_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM users WHERE id = %s;", (user_id,))
+            if not cur.fetchone():
+                return None
+            clauses, params = [], []
+            if "fullName" in updates or "name" in updates:
+                clauses.append("full_name = %s")
+                params.append((updates.get("fullName") or updates.get("name"))[:150])
+            if "isActive" in updates:
+                clauses.append("is_active = %s")
+                params.append(bool(updates["isActive"]))
+            if "role" in updates:
+                cur.execute("SELECT id FROM roles WHERE name = %s;", (updates["role"],))
+                rrow = cur.fetchone()
+                if rrow:
+                    clauses.append("role_id = %s")
+                    params.append(rrow["id"])
+            if "planTier" in updates:
+                clauses.append("plan_tier = %s")
+                params.append(str(updates["planTier"])[:30])
+            if "billingStatus" in updates:
+                clauses.append("billing_status = %s")
+                params.append(str(updates["billingStatus"])[:30])
+            if "monthlyPriceUsd" in updates:
+                clauses.append("monthly_price_usd = %s")
+                params.append(float(updates["monthlyPriceUsd"]))
+            if "notes" in updates:
+                clauses.append("notes = %s")
+                params.append(updates["notes"])
+            if "newPassword" in updates and updates["newPassword"]:
+                clauses.append("password_hash = %s")
+                params.append(hash_password(str(updates["newPassword"])))
+            if isinstance(updates.get("permissions"), dict):
+                clauses.append("permissions_json = %s::jsonb")
+                params.append(json.dumps(updates["permissions"]))
+            if isinstance(updates.get("settings"), dict):
+                clauses.append("user_settings_json = COALESCE(user_settings_json, '{}'::jsonb) || %s::jsonb")
+                params.append(json.dumps(updates["settings"]))
+
+            if clauses:
+                params.append(user_id)
+                cur.execute(f"UPDATE users SET {', '.join(clauses)}, updated_at = NOW() WHERE id = %s;", params)
+                conn.commit()
+                self.write_audit_log(admin_id, "ADMIN_UPDATE_USER", "users", user_id, {k: v for k, v in updates.items() if k != "newPassword"})
+        return self.get_user_by_id(user_id)
+
+    def admin_delete_user(self, user_id: str, admin_id: Optional[str] = None) -> bool:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM users WHERE id = %s AND email <> 'admin@agripulse.ai';", (user_id,))
+            deleted = cur.rowcount > 0
+            conn.commit()
+        if deleted:
+            self.write_audit_log(admin_id, "ADMIN_DELETE_USER", "users", user_id, {})
+        return deleted
+
+    def admin_list_billing_transactions(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT b.*, u.email AS user_email, u.full_name AS user_name
+                FROM billing_transactions b
+                LEFT JOIN users u ON u.id = b.user_id
+                ORDER BY b.created_at DESC
+                LIMIT %s;
+                """,
+                (limit,),
+            )
+            rows = cur.fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "userId": str(r["user_id"]),
+                "userEmail": r.get("user_email") or "",
+                "userName": r.get("user_name") or "",
+                "planTier": r["plan_tier"],
+                "amountUsd": float(r["amount_usd"]),
+                "currency": r.get("currency") or "USD",
+                "status": r["status"],
+                "paymentMethod": r.get("payment_method") or "Manual",
+                "referenceCode": r.get("reference_code") or "",
+                "periodStart": r["period_start"].isoformat() if r.get("period_start") else "",
+                "periodEnd": r["period_end"].isoformat() if r.get("period_end") else "",
+                "notes": r.get("notes") or "",
+                "createdAt": r["created_at"].isoformat() if r.get("created_at") else "",
+            }
+            for r in rows
+        ]
+
+    def admin_record_payment(self, payload: Dict[str, Any], admin_id: Optional[str] = None) -> Dict[str, Any]:
+        tx_id = str(uuid4())
+        user_id = str(payload["userId"])
+        plan = str(payload.get("planTier") or "PRO")
+        amount = float(payload.get("amountUsd") or 0.0)
+        tx_status = str(payload.get("status") or "PAID").upper()
+        method = str(payload.get("paymentMethod") or "Card / Manual")
+        ref = str(payload.get("referenceCode") or f"INV-{secrets.token_hex(3).upper()}")
+        notes = payload.get("notes") or ""
+
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO billing_transactions (
+                    id, user_id, plan_tier, amount_usd, status, payment_method, reference_code, recorded_by, notes
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
+                """,
+                (tx_id, user_id, plan, amount, tx_status, method, ref, admin_id, notes),
+            )
+            if tx_status == "PAID":
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET plan_tier = %s,
+                        billing_status = 'PAID',
+                        monthly_price_usd = %s,
+                        next_billing_date = NOW() + INTERVAL '30 days',
+                        updated_at = NOW()
+                    WHERE id = %s;
+                    """,
+                    (plan, amount, user_id),
+                )
+            conn.commit()
+        self.write_audit_log(admin_id, "RECORD_PAYMENT", "billing_transactions", tx_id, {"userId": user_id, "plan": plan, "amount": amount})
+        return {"id": tx_id, "referenceCode": ref, "status": tx_status}
+
+    def admin_get_esp32_devices(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM esp32_devices ORDER BY last_seen_at DESC;")
+            rows = cur.fetchall()
+        return [
+            {
+                "deviceId": r["device_id"],
+                "pumpId": r.get("pump_id") or "",
+                "firmwareVersion": r.get("firmware_version") or "",
+                "lastRssi": r.get("last_rssi"),
+                "lastIp": r.get("last_ip") or "",
+                "packetsReceived": int(r.get("packets_received") or 0),
+                "lastPayload": r.get("last_payload_json") or {},
+                "lastSeenAt": r["last_seen_at"].isoformat() if r.get("last_seen_at") else "",
+            }
+            for r in rows
+        ]
+
+    def admin_get_audit_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT a.*, u.email AS actor_email
+                FROM audit_logs a
+                LEFT JOIN users u ON u.id = a.user_id
+                ORDER BY a.created_at DESC
+                LIMIT %s;
+                """,
+                (limit,),
+            )
+            rows = cur.fetchall()
+        return [
+            {
+                "id": r["id"],
+                "actorEmail": r.get("actor_email") or "system",
+                "action": r["action"],
+                "entityType": r["entity_type"],
+                "entityId": r["entity_id"],
+                "newValues": r.get("new_values") or {},
+                "createdAt": r["created_at"].isoformat() if r.get("created_at") else "",
+            }
+            for r in rows
+        ]
+
+    def admin_purge_data(self, scope: str, admin_id: Optional[str] = None) -> Dict[str, Any]:
+        allowed_scopes = {
+            "telemetry": ["sensor_telemetry", "weibull_predictions", "esp32_devices"],
+            "alerts": ["telemetry_alerts"],
+            "work_orders": ["loto_checklists", "work_orders"],
+            "crop_scans": ["field_crop_scans"],
+            "visitors": ["visitor_page_events", "visitor_sessions"],
+            "all_operational": [
+                "loto_checklists",
+                "work_orders",
+                "telemetry_alerts",
+                "field_crop_scans",
+                "sensor_telemetry",
+                "weibull_predictions",
+                "esp32_devices",
+                "pumps",
+            ],
+        }
+        tables = allowed_scopes.get(scope)
+        if not tables:
+            raise ValueError(f"Unsupported purge scope: {scope}")
+        with self.connect() as conn, conn.cursor() as cur:
+            for tbl in tables:
+                cur.execute(f"DELETE FROM {tbl};")
+            conn.commit()
+        self.write_audit_log(admin_id, "PURGE_DATA", "database", scope, {"tablesCleared": tables})
+        return {"scope": scope, "tablesCleared": tables}
+
+    def write_audit_log(
+        self,
+        user_id: Optional[str],
+        action: str,
+        entity_type: str,
+        entity_id: str,
+        new_values: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        try:
+            with self.connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO audit_logs (user_id, action, entity_type, entity_id, new_values)
+                    VALUES (%s, %s, %s, %s, %s::jsonb);
+                    """,
+                    (user_id, action[:30], entity_type[:50], str(entity_id)[:100], json.dumps(new_values or {}, default=str)),
+                )
+                conn.commit()
+        except Exception as e:
+            logger.debug(f"Audit log skipped: {e}")
 
 
 db = NeonDatabase()

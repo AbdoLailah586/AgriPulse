@@ -102,7 +102,7 @@ class IndustrialDiagnosticEngine:
             std_10 = (sensor_recent_stds or {}).get(sensor)
             had_var = (sensor_had_variance or {}).get(sensor, False)
 
-            hard_zero_dropout = (curr_val == 0.0) and any_energized
+            hard_zero_dropout = (curr_val == 0.0) and any_energized and (mode == "industrial" or had_var)
             sudden_freeze = bool(had_var and std_10 is not None and std_10 < 1e-4)
             dead_industrial_flatline = (
                 mode == "industrial"
