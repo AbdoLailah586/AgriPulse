@@ -94,15 +94,27 @@ class IndustrialDiagnosticEngine:
             return decoupled_sensors
 
         active_set = PROTOTYPE_ACTIVE_SENSORS if mode == "prototype" else set(self.roles.keys())
-        any_energized = any(float(v or 0.0) > 0.0 for v in current_readings.values())
+        if mode == "prototype":
+            pump_running = (float(current_readings.get("sensor_05", 0.0) or 0.0) > 0.05) or (
+                float(current_readings.get("sensor_28", 0.0) or 0.0) > 0.1
+            )
+            if not pump_running:
+                # Benchtop rig is unpowered / STANDBY: optional or unpowered channels must not trigger decoupling alarms
+                return decoupled_sensors
+            any_energized = True
+        else:
+            any_energized = any(float(v or 0.0) > 0.0 for v in current_readings.values())
 
         for sensor in sorted(active_set):
-            curr_val = float(current_readings.get(sensor, 0.0))
+            curr_val = float(current_readings.get(sensor, 0.0) or 0.0)
             std_60 = (sensor_rolling_stds or {}).get(sensor)
             std_10 = (sensor_recent_stds or {}).get(sensor)
             had_var = (sensor_had_variance or {}).get(sensor, False)
 
-            hard_zero_dropout = (curr_val == 0.0) and any_energized and (mode == "industrial" or had_var)
+            if mode == "prototype" and sensor in ("sensor_13", "sensor_40") and abs(curr_val) <= 1e-3 and not had_var:
+                continue
+
+            hard_zero_dropout = (abs(curr_val) <= 1e-4) and any_energized and (mode == "industrial" or had_var)
             sudden_freeze = bool(had_var and std_10 is not None and std_10 < 1e-4)
             dead_industrial_flatline = (
                 mode == "industrial"

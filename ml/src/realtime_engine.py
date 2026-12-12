@@ -79,6 +79,14 @@ class StrictPumpRealTimeEngine:
         self.last_prediction: Optional[Dict[str, Any]] = None
         self.last_hybrid_rul: Optional[Dict[str, Any]] = None
 
+    @staticmethod
+    def _is_prototype_standby(reading: Dict[str, Any]) -> bool:
+        return (
+            str(reading.get("mode", "industrial")).lower() == "prototype"
+            and float(reading.get("sensor_05", 0.0) or 0.0) <= 0.05
+            and float(reading.get("sensor_28", 0.0) or 0.0) <= 0.1
+        )
+
     def hydrate_buffer(self, readings: List[Dict[str, Any]]) -> int:
         """Pre-loads historical telemetry rows into the causal buffer."""
         count = 0
@@ -87,7 +95,13 @@ class StrictPumpRealTimeEngine:
             count += 1
         for s in self.sensors:
             vals = [float(r.get(s, 0.0)) for r in self.buffer]
-            if len(vals) >= 2 and float(np.std(vals, ddof=1)) > 1e-3:
+            is_proto_only = all(str(r.get("mode", "industrial")).lower() == "prototype" for r in self.buffer)
+            var_thresh = 0.01 if is_proto_only else 1e-3
+            if is_proto_only:
+                active_vals = [float(r.get(s, 0.0)) for r in self.buffer if not self._is_prototype_standby(r)]
+                if len(active_vals) >= 5 and float(np.std(active_vals, ddof=1)) > var_thresh:
+                    self.had_variance[s] = True
+            elif len(vals) >= 2 and float(np.std(vals, ddof=1)) > var_thresh:
                 self.had_variance[s] = True
         return count
 
@@ -203,17 +217,19 @@ class StrictPumpRealTimeEngine:
         buffer_len = len(self.buffer)
         buffer_fill_pct = min(100.0, round((buffer_len / WARMUP_MINUTES) * 100.0, 1))
 
+        is_standby = self._is_prototype_standby(reading)
+
         if buffer_len < WARMUP_MINUTES:
             out = {
                 "pump_id": self.pump_id,
                 "timestamp": reading_time,
                 "mode": mode,
-                "status": "INITIALIZING",
+                "status": "STANDBY" if is_standby else "INITIALIZING",
                 "health_index_pct": 100.0,
                 "risk_score": 0.0,
                 "smooth_risk_score": 0.0,
-                "rul_hours": 1850,
-                "rul_window": "Warming up causal buffer",
+                "rul_hours": 2500,
+                "rul_window": "Standby (Motor Unpowered)" if is_standby else "Warming up causal buffer",
                 "model_used": self.model is not None,
                 "buffer_ready": False,
                 "buffer_fill_pct": buffer_fill_pct,
@@ -226,6 +242,8 @@ class StrictPumpRealTimeEngine:
                 "current_readings": {s: float(reading.get(s, 0.0)) for s in self.sensors},
             }
             warmup_rul = self._sync_and_update_machine_rul(out, reading, daily_hours=8.0)
+            out["rul_hours"] = max(1, int(round(warmup_rul["rul_hours"])))
+            out["rul_window"] = f"{int(round(warmup_rul['rul_p10_conservative_hours']))}h – {int(round(warmup_rul['rul_p90_optimistic_hours']))}h (P10–P90)"
             out["rul_days"] = warmup_rul["rul_days"]
             out["rul_p10_conservative_hours"] = warmup_rul["rul_p10_conservative_hours"]
             out["rul_p50_median_hours"] = warmup_rul["rul_p50_median_hours"]
@@ -240,8 +258,36 @@ class StrictPumpRealTimeEngine:
         rolling_stds: Dict[str, float] = {}
         recent_stds: Dict[str, float] = {}
 
+        proto_min_stds = {
+            "sensor_00": 0.45,
+            "sensor_04": 200.0,
+            "sensor_05": 0.40,
+            "sensor_11": 0.40,
+            "sensor_13": 0.45,
+            "sensor_28": 0.75,
+            "sensor_40": 3.0,
+        }
+        proto_nominals = {
+            "sensor_00": 0.30,
+            "sensor_04": 2500.0,
+            "sensor_05": 2.20,
+            "sensor_11": 2.20,
+            "sensor_13": 0.20,
+            "sensor_28": 4.50,
+            "sensor_40": 32.0,
+        }
+
+        past_proto_active = [r for r in self.buffer[:-1] if not self._is_prototype_standby(r)] if (mode == "prototype" and not is_standby) else []
+
         for sensor in self.sensors:
-            past_series = [float(r.get(sensor, 0.0)) for r in self.buffer[:-1]]
+            if mode == "prototype" and not is_standby:
+                if len(past_proto_active) >= 5:
+                    past_series = [float(r.get(sensor, 0.0)) for r in past_proto_active]
+                else:
+                    # Just transitioned from STANDBY -> RUNNING: avoid comparing active flow/current to 0.0 standby history
+                    past_series = [proto_nominals.get(sensor, float(reading.get(sensor, 0.0)))] * 15
+            else:
+                past_series = [float(r.get(sensor, 0.0)) for r in self.buffer[:-1]]
             all_recent = [float(r.get(sensor, 0.0)) for r in self.buffer[-10:]]
             curr_val = float(reading.get(sensor, 0.0))
 
@@ -249,10 +295,13 @@ class StrictPumpRealTimeEngine:
             std_15 = float(np.std(past_series[-15:], ddof=1)) if len(past_series) >= 15 else 0.001
             mean_60 = float(np.mean(past_series[-60:]))
             delta_60 = curr_val - mean_60
-            std_60 = float(np.std(past_series[-60:], ddof=1))
+            std_60 = float(np.std(past_series[-60:], ddof=1)) if len(past_series) >= 2 else 0.0
             std_10 = float(np.std(all_recent, ddof=1)) if len(all_recent) >= 2 else 0.0
 
-            if std_60 > 1e-3:
+            if mode == "prototype":
+                if not is_standby and len(past_proto_active) >= 5 and std_60 > 0.01:
+                    self.had_variance[sensor] = True
+            elif std_60 > 1e-3:
                 self.had_variance[sensor] = True
 
             rolling_stds[sensor] = std_60
@@ -260,14 +309,61 @@ class StrictPumpRealTimeEngine:
 
             feature_vector.extend([curr_val, mean_15, std_15, delta_60])
 
-            if std_60 < 1e-3:
-                # In prototype mode or steady baselines, also measure relative shift from mean_60
+            if mode == "prototype":
+                if sensor in ("sensor_13", "sensor_40") and abs(curr_val) <= 1e-3 and not self.had_variance.get(sensor, False):
+                    signed_z_scores[sensor] = 0.0
+                else:
+                    eff_sd = max(std_60, proto_min_stds.get(sensor, 0.45))
+                    signed_z_scores[sensor] = (curr_val - mean_60) / eff_sd
+            elif std_60 < 1e-3:
                 if abs(mean_60) > 1e-3 and abs(curr_val - mean_60) / abs(mean_60) > 0.15:
                     signed_z_scores[sensor] = ((curr_val - mean_60) / abs(mean_60)) * 10.0
                 else:
                     signed_z_scores[sensor] = 0.0
             else:
                 signed_z_scores[sensor] = (curr_val - mean_60) / std_60
+
+        if is_standby:
+            self.warning_consecutive_mins = 0
+            self.critical_consecutive_mins = 0
+            self.score_history.clear()
+            out = {
+                "pump_id": self.pump_id,
+                "timestamp": reading_time,
+                "mode": mode,
+                "status": "STANDBY",
+                "health_index_pct": 100.0,
+                "risk_score": 0.0,
+                "smooth_risk_score": 0.0,
+                "rul_hours": 2500,
+                "rul_window": "Standby (Motor Unpowered)",
+                "model_used": False,
+                "buffer_ready": True,
+                "buffer_fill_pct": 100.0,
+                "persistence_active_mins": 0,
+                "attributed_sensor": None,
+                "attribution_summary": {
+                    "attributed_sensor": "sensor_05",
+                    "fault_category": "STANDBY_IDLE",
+                    "hypothesis_title": "Pump Standby (Motor Unpowered — Live Sensors Streaming)",
+                    "engineering_rationale": "DC Motor current (0.00 A) and flow (0.00 L/min) confirm standby state. Environmental & vibration sensors are live.",
+                },
+                "sensor_contributions_pct": None,
+                "ranked_anomalies": None,
+                "stagnation_alerts": None,
+                "current_readings": {s: float(reading.get(s, 0.0)) for s in self.sensors},
+            }
+            hybrid_rul = self._sync_and_update_machine_rul(out, reading, daily_hours=8.0)
+            out["rul_hours"] = max(1, int(round(hybrid_rul["rul_hours"])))
+            out["rul_window"] = f"{int(round(hybrid_rul['rul_p10_conservative_hours']))}h – {int(round(hybrid_rul['rul_p90_optimistic_hours']))}h (P10–P90)"
+            out["rul_days"] = hybrid_rul["rul_days"]
+            out["rul_p10_conservative_hours"] = hybrid_rul["rul_p10_conservative_hours"]
+            out["rul_p50_median_hours"] = hybrid_rul["rul_p50_median_hours"]
+            out["rul_p90_optimistic_hours"] = hybrid_rul["rul_p90_optimistic_hours"]
+            out["bottleneck_subsystem"] = hybrid_rul["bottleneck_subsystem"]
+            out["maintenance_urgency"] = hybrid_rul["maintenance_urgency"]
+            self.last_prediction = out
+            return out
 
         raw_risk = 0.0
         model_used = False

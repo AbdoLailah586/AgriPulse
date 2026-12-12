@@ -129,7 +129,8 @@ float sampleVibrationRMS(Adafruit_ADXL345_Unified& accel, bool available, float 
     float ac = mags[i] - meanMag;
     sumSq += ac * ac;
   }
-  return sqrtf(sumSq / static_cast<float>(N));
+  float rms = sqrtf(sumSq / static_cast<float>(N));
+  return (rms < 0.002f) ? 0.0f : rms;
 }
 
 float calibrateACSZero() {

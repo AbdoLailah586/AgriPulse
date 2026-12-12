@@ -125,7 +125,7 @@ def test_neon_and_fastapi_gateway():
     assert isinstance(p.json()["data"], list)
 
     pred = client.post("/api/v1/predict?hydrate_if_cold=true", json={
-        "pump_id": "P-04",
+        "pump_id": "PYTEST_GW",
         "mode": "industrial",
         "sensor_00": 5.84,
         "sensor_04": 618.0,
@@ -144,9 +144,15 @@ def test_neon_and_fastapi_gateway():
     assert docs.status_code == 200
     assert len(docs.json()["data"]) >= 8
 
-    chat = client.post("/api/v1/assistant/chat", json={"question": "Diagnose cavitation on P-04", "pumpId": "P-04"})
+    chat = client.post("/api/v1/assistant/chat", json={"question": "Diagnose cavitation on P-04", "pumpId": "PYTEST_GW"})
     assert chat.status_code == 200
     assert len(chat.json()["response"]) > 40
+
+    with db.connect() as conn, conn.cursor() as cur:
+        for tbl in ("work_orders", "telemetry_alerts", "sensor_telemetry", "weibull_predictions", "pumps"):
+            col = "id" if tbl == "pumps" else "pump_id"
+            cur.execute(f"DELETE FROM {tbl} WHERE {col} = 'PYTEST_GW';")
+        conn.commit()
 
 
 def test_cv_crop_scan_endpoints_and_neon_persistence():
@@ -175,7 +181,7 @@ def test_cv_crop_scan_endpoints_and_neon_persistence():
     leaf_resp = client.post(
         "/api/v1/crop-scan",
         files={"file": ("leaf_sample.jpg", leaf_bytes, "image/jpeg")},
-        data={"task": "leaf", "pump_id": "P-04", "soil_moisture_pct": "24.0", "air_humidity_pct": "42.0"},
+        data={"task": "leaf", "pump_id": "PYTEST_CV_P4", "soil_moisture_pct": "24.0", "air_humidity_pct": "42.0"},
     )
     assert leaf_resp.status_code == 200
     leaf_json = leaf_resp.json()
@@ -195,7 +201,7 @@ def test_cv_crop_scan_endpoints_and_neon_persistence():
     ripe_resp = client.post(
         "/api/v1/crop-scan",
         files={"image": ("fruit_sample.jpg", fruit_bytes, "image/jpeg")},
-        data={"task": "ripeness", "pump_id": "P-01"},
+        data={"task": "ripeness", "pump_id": "PYTEST_CV_P1"},
     )
     assert ripe_resp.status_code == 200
     ripe_json = ripe_resp.json()
@@ -207,13 +213,21 @@ def test_cv_crop_scan_endpoints_and_neon_persistence():
     ids = {row["id"] for row in hist.json()["data"]}
     assert leaf_id in ids
 
+    with db.connect() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM loto_checklists WHERE work_order_id IN (SELECT id FROM work_orders WHERE pump_id IN ('PYTEST_CV_P4', 'PYTEST_CV_P1'));")
+        for tbl in ("work_orders", "telemetry_alerts", "field_crop_scans", "pumps"):
+            col = "associated_pump_id" if tbl == "field_crop_scans" else ("id" if tbl == "pumps" else "pump_id")
+            cur.execute(f"DELETE FROM {tbl} WHERE {col} IN ('PYTEST_CV_P4', 'PYTEST_CV_P1');")
+        conn.commit()
+
 
 def test_hybrid_rul_endpoint_and_shared_buffer():
     client = TestClient(app)
     base = datetime(2026, 12, 5, 1, 0, 0, tzinfo=timezone.utc)
-    # Hydrate P-04 via /predict and then query /rul WITHOUT re-sending 61 warmup packets
+    pid = "PYTEST_RUL"
+    # Hydrate PYTEST_RUL via /predict and then query /rul WITHOUT re-sending 61 warmup packets
     pred = client.post("/predict?hydrate_if_cold=true", json={
-        "pump_id": "P-04",
+        "pump_id": pid,
         "timestamp": base.isoformat(),
         "mode": "industrial",
         "sensor_00": 5.84, "sensor_04": 618.0, "sensor_05": 88.5,
@@ -223,7 +237,7 @@ def test_hybrid_rul_endpoint_and_shared_buffer():
     assert pred.json()["buffer_ready"] is True
 
     rul = client.post("/rul?daily_hours=8", json={
-        "pump_id": "P-04",
+        "pump_id": pid,
         "timestamp": (base + timedelta(minutes=1)).isoformat(),
         "mode": "industrial",
         "sensor_00": 5.95, "sensor_04": 618.0, "sensor_05": 88.8,
@@ -236,10 +250,16 @@ def test_hybrid_rul_endpoint_and_shared_buffer():
     assert set(rj["subsystem_breakdown"].keys()) >= {"bearing_de", "thrust_bearing", "coupling", "impeller_hydraulics", "mechanical_seal", "motor_stator"}
     assert rj["bottleneck_subsystem"] in rj["subsystem_breakdown"]
 
-    dash_rul = client.get("/api/v1/pumps/P-04/rul")
+    dash_rul = client.get(f"/api/v1/pumps/{pid}/rul")
     assert dash_rul.status_code == 200
     assert "subsystemBreakdown" in dash_rul.json()["data"]
     assert len(dash_rul.json()["data"]["decayCurve"]) >= 3
+
+    with db.connect() as conn, conn.cursor() as cur:
+        for tbl in ("telemetry_alerts", "sensor_telemetry", "weibull_predictions", "pumps"):
+            col = "id" if tbl == "pumps" else "pump_id"
+            cur.execute(f"DELETE FROM {tbl} WHERE {col} = %s;", (pid,))
+        conn.commit()
 
 
 def test_end_to_end_cross_subsystem_coupling():
@@ -248,9 +268,10 @@ def test_end_to_end_cross_subsystem_coupling():
     from PIL import Image
 
     client = TestClient(app)
+    pid = "PYTEST_COUPLED"
     # 1. Hardware ESP32 sends Track A + Track B telemetry packet to /telemetry/ingest
     ing = client.post("/api/v1/telemetry/ingest", json={
-        "pump_id": "P-04",
+        "pump_id": pid,
         "mode": "industrial",
         "readings": {
             "sensor_00": 6.20, "sensor_04": 615.0, "sensor_05": 89.0,
@@ -274,7 +295,7 @@ def test_end_to_end_cross_subsystem_coupling():
     cs = client.post(
         "/api/v1/crop-scan",
         files={"file": ("leaf_coupled.jpg", leaf_bytes, "image/jpeg")},
-        data={"task": "leaf", "pump_id": "P-04"},
+        data={"task": "leaf", "pump_id": pid},
     )
     assert cs.status_code == 200
     cj = cs.json()
@@ -282,12 +303,75 @@ def test_end_to_end_cross_subsystem_coupling():
     assert cj["sample"]["linkedPumpRulHours"] is not None
 
     # 3. Verify /system/coupling links ML + RUL + Hardware + CV + Alerts + RAG
-    coup = client.get("/api/v1/system/coupling?pump_id=P-04")
+    coup = client.get(f"/api/v1/system/coupling?pump_id={pid}")
     assert coup.status_code == 200
     graph = coup.json()["coupling_graph"]
     assert graph["hardware_field_environment"]["soil_moisture_pct"] == 18.5
     assert graph["ml_and_rul_shared_buffer"]["latest_rul"] is not None
     assert graph["latest_cv_crop_scan"] is not None
+
+    with db.connect() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM loto_checklists WHERE work_order_id IN (SELECT id FROM work_orders WHERE pump_id = %s);", (pid,))
+        for tbl in ("work_orders", "telemetry_alerts", "field_crop_scans", "sensor_telemetry", "weibull_predictions", "esp32_devices", "pumps"):
+            col = "associated_pump_id" if tbl == "field_crop_scans" else ("id" if tbl == "pumps" else "pump_id")
+            cur.execute(f"DELETE FROM {tbl} WHERE {col} = %s;", (pid,))
+        conn.commit()
+
+
+def test_prototype_standby_no_false_alarms_or_93x_wear():
+    from ml.src.machine_rul import rul_registry
+    pid = "PYTEST_PROTO_STANDBY"
+    eng = engine_registry.get_or_create(pid)
+    base = datetime(2026, 2, 2, 10, 0, 0, tzinfo=timezone.utc)
+    for i in range(65):
+        # Reproduce exact bench condition: pump unpowered (0A, 0 flow), transient loose contact on sensor_13 (0.05 -> 7e-7),
+        # hand touch bump on sensor_00 (0.25 -> 1.1), deferred sensor_40 (0.0).
+        s13 = 0.056 if i < 2 else 7.15e-7
+        s00 = 1.098 if i == 63 else 0.24
+        res = eng.process_reading({
+            "pump_id": pid,
+            "mode": "prototype",
+            "timestamp": (base + timedelta(minutes=i)).isoformat(),
+            "sensor_00": s00,
+            "sensor_04": 2500.0,
+            "sensor_05": 0.0,
+            "sensor_11": 0.0,
+            "sensor_13": s13,
+            "sensor_28": 0.0,
+            "sensor_40": 0.0,
+        })
+    assert res["status"] == "STANDBY"
+    assert res["health_index_pct"] == 100.0
+    assert res["risk_score"] == 0.0
+    assert not res.get("stagnation_alerts")
+
+    rul_out = eng.compute_hybrid_rul(reading=None, daily_hours=8.0)
+    assert rul_out["active_fault_code"] == "STANDBY_IDLE"
+    assert rul_out["overall_wear_acceleration_factor"] == 1.0
+    assert rul_out["rul_hours"] >= 1400.0
+
+    # Now transition to real pump running normal: prototype_baseline must NOT divide by 1e-6!
+    run_res = eng.process_reading({
+        "pump_id": pid,
+        "mode": "prototype",
+        "timestamp": (base + timedelta(minutes=65)).isoformat(),
+        "sensor_00": 0.42,
+        "sensor_04": 2500.0,
+        "sensor_05": 1.85,
+        "sensor_11": 1.85,
+        "sensor_13": 0.0,
+        "sensor_28": 4.2,
+        "sensor_40": 0.0,
+    })
+    assert run_res["status"] == "NORMAL"
+    run_rul = rul_registry.get_or_create(pid, mode="prototype").update({
+        "pump_id": pid,
+        "mode": "prototype",
+        "timestamp": (base + timedelta(minutes=66)).isoformat(),
+        "sensor_00": 0.42, "sensor_04": 2500.0, "sensor_05": 1.85, "sensor_11": 1.85, "sensor_13": 0.0, "sensor_28": 4.2, "sensor_40": 0.0,
+    }, predict_output=run_res)
+    assert run_rul["overall_wear_acceleration_factor"] <= 2.0
+    assert run_rul["rul_hours"] >= 1400.0
 
 
 def test_prototype_stagnation_ignores_unmounted_adxl2_and_ds18b20():
@@ -380,7 +464,10 @@ def test_real_auth_rbac_admin_billing_cookies_and_customizations():
     assert pub.status_code == 200
     assert "customizations" in pub.json()["data"]
 
-    # Cleanup test user and test rows cleanly
+    # Cleanup ONLY the synthetic test user, billing row, and visitor session cleanly
     assert client.delete(f"/api/v1/admin/users/{user_id}", headers=admin_headers).status_code == 200
-    assert client.post("/api/v1/admin/purge", headers=admin_headers, json={"scope": "visitors"}).status_code == 200
-    assert client.post("/api/v1/admin/purge", headers=admin_headers, json={"scope": "all_operational"}).status_code == 200
+    with db.connect() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM visitor_page_events WHERE session_id::text = %s;", (sid,))
+        cur.execute("DELETE FROM visitor_sessions WHERE id::text = %s;", (sid,))
+        cur.execute("DELETE FROM audit_logs WHERE entity_id IN (%s, %s);", (user_id, sid))
+        conn.commit()

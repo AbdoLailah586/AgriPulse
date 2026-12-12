@@ -920,22 +920,29 @@ def get_pump_rul(
 
     engine = engine_registry.get_or_create(pump_id)
     if not engine.buffer:
-        metrics = pump.get("metrics") or {}
-        seed_reading = {
-            "pump_id": pump_id,
-            "timestamp": datetime.now(timezone.utc),
-            "mode": "industrial",
-            "sensor_00": float(metrics.get("vibrationRms", 1.82)),
-            "sensor_04": float(metrics.get("rpm", 634.0)),
-            "sensor_05": float(metrics.get("currentAmps", 76.0)),
-            "sensor_11": float(metrics.get("currentAmps", 48.0)),
-            "sensor_13": float(metrics.get("vibrationRms", 2.15)) * 1.15,
-            "sensor_28": float(metrics.get("flowRate", 1055.0)),
-            "sensor_40": float(metrics.get("bearingTemp", 55.0)),
-            "sensor_48": float(metrics.get("dischargePressure", 4.5)),
-        }
-        _hydrate_engine_if_needed(pump_id, seed_reading, auto_hydrate=True)
-        engine.process_reading(seed_reading)
+        real_hist = db.get_recent_sensor_buffer_rows(pump_id, limit=65) if db.is_configured else []
+        if real_hist:
+            engine.hydrate_buffer(real_hist)
+            rul_model = rul_registry.get_or_create(pump_id, mode=str(real_hist[-1].get("mode", "prototype")))
+            rul_model.hydrate_from_buffer(real_hist, mode=str(real_hist[-1].get("mode", "prototype")))
+            engine.process_reading(real_hist[-1])
+        else:
+            metrics = pump.get("metrics") or {}
+            inferred_mode = "prototype" if ("ESP32" in str(pump.get("model", "")) or "AD20P" in str(pump.get("model", ""))) else "industrial"
+            seed_reading = {
+                "pump_id": pump_id,
+                "timestamp": datetime.now(timezone.utc),
+                "mode": inferred_mode,
+                "sensor_00": float(metrics.get("vibrationRms", 0.0)),
+                "sensor_04": 2500.0 if inferred_mode == "prototype" else 634.0,
+                "sensor_05": float(metrics.get("motorCurrent", 0.0)),
+                "sensor_11": float(metrics.get("motorCurrent", 0.0)),
+                "sensor_13": float(metrics.get("couplingVibrationRms", 0.0)),
+                "sensor_28": float(metrics.get("flowRate", 0.0)),
+                "sensor_40": float(metrics.get("casingTemp", 0.0)),
+                "sensor_48": metrics.get("dischargePressure"),
+            }
+            engine.process_reading(seed_reading)
 
     hybrid = engine.compute_hybrid_rul(reading=None, daily_hours=daily_hours)
     rul_h = hybrid["rul_hours"]

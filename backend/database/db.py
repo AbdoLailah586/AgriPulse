@@ -642,10 +642,12 @@ class NeonDatabase:
                 st = pred.get("status", "NORMAL")
                 mapped_status = "HEALTHY" if st in ("NORMAL", "INITIALIZING") else st
                 health = int(round(float(pred.get("health_index_pct", 100.0))))
-                rul = int(pred.get("rul_hours") or 1850)
+                rul = int(pred.get("rul_hours") or 2500)
                 summary = pred.get("attribution_summary") or {}
                 failure_mode = summary.get("hypothesis_title") or (
-                    "Warming up live telemetry buffer" if st == "INITIALIZING" else "Nominal Live Operation"
+                    "Pump Standby (Motor Unpowered — Live Sensors Active)"
+                    if st == "STANDBY"
+                    else ("Warming up live telemetry buffer" if st == "INITIALIZING" else "Nominal Live Operation")
                 )
 
                 cur.execute(

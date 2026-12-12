@@ -272,6 +272,14 @@ class MachineRULModel:
         self.total_monitored_hours: float = initial_operating_hours
         self.had_variance: Dict[str, bool] = {s: False for s in self.sensors}
 
+    @staticmethod
+    def _is_prototype_standby(current: Dict[str, float], mode: str) -> bool:
+        return (
+            mode == "prototype"
+            and float(current.get("sensor_05", 0.0) or 0.0) <= 0.05
+            and float(current.get("sensor_28", 0.0) or 0.0) <= 0.1
+        )
+
     def hydrate_from_buffer(self, readings: List[Dict[str, Any]], mode: str = "industrial") -> int:
         """Synchronizes causal buffer from StrictPumpRealTimeEngine without duplicating warmup."""
         if len(self.buffer) >= len(readings):
@@ -282,12 +290,17 @@ class MachineRULModel:
             if r.get("sensor_48") is not None:
                 row["sensor_48"] = float(r["sensor_48"])
             self.buffer.append(row)
+        active_rows = [r for r in self.buffer if r.get("sensor_05", 0.0) > 0.05 or r.get("sensor_28", 0.0) > 0.1]
         for s in self.sensors:
-            vals = [row[s] for row in self.buffer]
-            if len(vals) >= 2 and statistics.stdev(vals) > 1e-3:
-                self.had_variance[s] = True
-            if mode == "prototype" and not self.prototype_baseline and vals:
-                self.prototype_baseline[s] = max(1e-6, statistics.median(vals))
+            vals = [row[s] for row in (active_rows if (mode == "prototype" and active_rows) else self.buffer)]
+            var_thresh = 0.01 if mode == "prototype" else 1e-3
+            if mode == "industrial" or len(active_rows) >= 5:
+                if len(vals) >= 2 and statistics.stdev(vals) > var_thresh:
+                    self.had_variance[s] = True
+            if mode == "prototype" and len(active_rows) >= 10 and s not in self.prototype_baseline and vals:
+                med = statistics.median(vals)
+                if med > 1e-3:
+                    self.prototype_baseline[s] = med
         return len(self.buffer)
 
     def reset_subsystem_after_maintenance(self, subsystem_key: str) -> None:
@@ -319,9 +332,24 @@ class MachineRULModel:
         z_scores: Dict[str, float] = {}
 
         past_rows = self.buffer[:-1]
+        is_standby = self._is_prototype_standby(current, mode)
+        active_past = [r for r in past_rows if not self._is_prototype_standby(r, mode)] if (mode == "prototype" and not is_standby) else past_rows
+        proto_min_stds = {
+            "sensor_00": 0.45,
+            "sensor_04": 200.0,
+            "sensor_05": 0.40,
+            "sensor_11": 0.40,
+            "sensor_13": 0.45,
+            "sensor_28": 0.75,
+            "sensor_40": 3.0,
+        }
+
         for s in self.sensors:
-            if len(past_rows) >= 2:
-                window = [r[s] for r in past_rows[-60:]]
+            if mode == "prototype" and not is_standby and len(active_past) < 5:
+                mu = PROTOTYPE_DEFAULTS[s]["nominal"]
+                sd = 0.0
+            elif len(active_past) >= 2:
+                window = [r[s] for r in active_past[-60:]]
                 mu = statistics.fmean(window)
                 sd = statistics.stdev(window)
             else:
@@ -330,10 +358,16 @@ class MachineRULModel:
             means_60[s] = mu
             stds_60[s] = sd
 
-            if sd < 1e-3:
+            if mode == "prototype":
+                if s in ("sensor_13", "sensor_40") and abs(current[s]) <= 1e-3 and not self.had_variance.get(s, False):
+                    z_scores[s] = 0.0
+                else:
+                    eff_sd = max(sd, proto_min_stds.get(s, 0.45))
+                    z_scores[s] = (current[s] - mu) / eff_sd
+            elif sd < 1e-3:
                 z_scores[s] = 0.0
             else:
-                if mode == "industrial" and s in INDUSTRIAL_NOMINALS:
+                if s in INDUSTRIAL_NOMINALS:
                     band = INDUSTRIAL_NOMINALS[s]["high"] - INDUSTRIAL_NOMINALS[s]["low"]
                     eff_sd = max(sd, band * 0.25)
                 else:
@@ -349,10 +383,12 @@ class MachineRULModel:
         if len(self.buffer) < self.warmup_minutes:
             return []
         recent_stds: Dict[str, float] = {}
+        pump_active_proto = (mode != "prototype") or not self._is_prototype_standby(current, mode)
+        var_thresh = 0.01 if mode == "prototype" else 1e-3
         for s in self.sensors:
             vals = [r[s] for r in self.buffer[-10:]]
             recent_stds[s] = statistics.stdev(vals) if len(vals) >= 2 else 0.0
-            if stds_60.get(s, 0.0) > 1e-3:
+            if pump_active_proto and stds_60.get(s, 0.0) > var_thresh:
                 self.had_variance[s] = True
         return pump_diagnostics.check_sensor_stagnation(
             current_readings=current,
@@ -367,11 +403,12 @@ class MachineRULModel:
     ) -> float:
         """Computes normalized load ratio relative to healthy nominal baseline."""
         if mode == "prototype":
-            base = self.prototype_baseline.get(sensor)
-            if base is None or base <= 1e-6:
-                base = PROTOTYPE_DEFAULTS[sensor]["nominal"]
+            default_nom = PROTOTYPE_DEFAULTS[sensor]["nominal"]
+            base = self.prototype_baseline.get(sensor, default_nom)
+            if base is None or base <= max(1e-3, default_nom * 0.1):
+                base = default_nom
             ratio = value / base
-            z_boost = max(0.0, z_val - 1.5) * 0.20
+            z_boost = max(0.0, z_val - 2.0) * 0.15
             return max(0.0, ratio + z_boost)
 
         nom = INDUSTRIAL_NOMINALS[sensor]["nominal"]
@@ -388,6 +425,15 @@ class MachineRULModel:
         Computes physics-informed Stress Acceleration Factors (AF >= 1.0) per subsystem
         and identifies the dominant active degradation mechanism from docs/fmea/*.md.
         """
+        if self._is_prototype_standby(current, mode):
+            standby_afs = {k: 1.0 for k in ("bearing_de", "thrust_bearing", "coupling", "impeller_hydraulics", "mechanical_seal", "motor_stator")}
+            return (
+                standby_afs,
+                "STANDBY_IDLE",
+                "Pump Off / Standby Mode (No Active Hydraulic Load)",
+                "iso_10816_standby_baseline.md",
+            )
+
         z_00 = z_scores.get("sensor_00", 0.0)
         z_04 = z_scores.get("sensor_04", 0.0)
         z_05 = z_scores.get("sensor_05", 0.0)
@@ -435,9 +481,14 @@ class MachineRULModel:
         af_impeller = 1.0
         if mode == "industrial":
             drop_28 = max(0.0, (INDUSTRIAL_NOMINALS["sensor_28"]["low"] - current["sensor_28"]) / INDUSTRIAL_NOMINALS["sensor_28"]["nominal"])
-        else:
+        elif current.get("sensor_05", 0.0) > 0.05:
+            # Motor is actively energized in prototype mode; near-zero flow indicates suction blockage or dry-run
             base_28 = self.prototype_baseline.get("sensor_28", PROTOTYPE_DEFAULTS["sensor_28"]["nominal"])
+            if base_28 <= 0.1:
+                base_28 = PROTOTYPE_DEFAULTS["sensor_28"]["nominal"]
             drop_28 = max(0.0, (base_28 * 0.80 - current["sensor_28"]) / max(1e-6, base_28))
+        else:
+            drop_28 = 0.0
         if drop_28 > 0.0:
             af_impeller += (drop_28 * 12.0) ** 2.0
         if z_28 < -2.0 and z_00 > 1.8:
@@ -627,6 +678,8 @@ class MachineRULModel:
     def _classify_urgency(
         self, rul_hours: float, stagnation_alerts: List[Dict[str, Any]], fault_code: str
     ) -> Tuple[str, str]:
+        if fault_code == "STANDBY_IDLE":
+            return "STANDBY_IDLE", "Pump motor unpowered (0.00 A, 0.00 L/min). Live board sensors ready and awaiting pump start."
         if stagnation_alerts:
             return "CRITICAL_SENSOR_FAULT", "Immediate transducer & wiring inspection (Event 5 flatline protection)."
         if fault_code == "HYDRAULIC_DRY_RUNNING" or rul_hours <= 2.0:
@@ -663,10 +716,14 @@ class MachineRULModel:
         if len(self.buffer) > self.max_buffer_len:
             self.buffer.pop(0)
 
-        if mode == "prototype" and len(self.buffer) >= min(15, self.warmup_minutes) and not self.prototype_baseline:
-            for s in self.sensors:
-                vals = [r[s] for r in self.buffer]
-                self.prototype_baseline[s] = max(1e-6, statistics.median(vals))
+        is_standby = self._is_prototype_standby(current, mode)
+        if mode == "prototype" and not is_standby and not self.prototype_baseline:
+            active_rows = [r for r in self.buffer if r.get("sensor_05", 0.0) > 0.05 or r.get("sensor_28", 0.0) > 0.1]
+            if len(active_rows) >= 10:
+                for s in self.sensors:
+                    med = statistics.median(r[s] for r in active_rows)
+                    if med > 1e-3:
+                        self.prototype_baseline[s] = med
 
         _, stds_60, z_scores = self._compute_causal_stats(current, mode=mode)
         stagnation_alerts = self._detect_stagnation(current, stds_60, mode=mode)
@@ -678,7 +735,7 @@ class MachineRULModel:
         )
 
         external_risk: Optional[float] = None
-        if predict_output is not None:
+        if predict_output is not None and not is_standby:
             external_risk = float(
                 predict_output.get("smooth_risk_score", predict_output.get("risk_score", 0.0))
             )
@@ -690,13 +747,16 @@ class MachineRULModel:
         for key, state in self.subsystems.items():
             af = afs[key]
             state.last_af = af
-            state.smoothed_af = alpha * af + (1.0 - alpha) * state.smoothed_af
-            state.effective_age_hours = min(
-                state.design_life_hours,
-                state.effective_age_hours + dt_hours * af,
-            )
+            if is_standby:
+                state.smoothed_af = 1.0
+            else:
+                state.smoothed_af = alpha * af + (1.0 - alpha) * state.smoothed_af
+                state.effective_age_hours = min(
+                    state.design_life_hours,
+                    state.effective_age_hours + dt_hours * af,
+                )
 
-        health_index = self._compute_composite_health(afs, external_risk, stagnation_alerts)
+        health_index = 100.0 if is_standby else self._compute_composite_health(afs, external_risk, stagnation_alerts)
         buffer_ready = len(self.buffer) >= self.warmup_minutes
         if buffer_ready:
             self.health_history.append(health_index)
