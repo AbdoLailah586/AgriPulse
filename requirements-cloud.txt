@@ -23,7 +23,8 @@ sqlalchemy>=2.0.0
 google-auth>=2.35.0
 
 # Engineering RAG (Native ChromaDB ONNX + Groq + Gemini REST)
-chromadb>=0.5.0
+chromadb>=0.5.0,<2.0.0
+tokenizers>=0.20.0,<1.0.0
 langchain-core>=0.3.0
 langchain-groq>=0.2.0
 pypdf>=4.2.0
