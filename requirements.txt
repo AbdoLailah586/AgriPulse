@@ -1,6 +1,6 @@
 # Core ML stack (WS1 data & features, WS2 models, WS3 explainability)
 pandas>=2.2
-numpy>=1.26,<3.0
+numpy>=2.6.0,<3.0
 scikit-learn>=1.5,<1.10.0
 xgboost>=2.1
 lightgbm>=4.5
