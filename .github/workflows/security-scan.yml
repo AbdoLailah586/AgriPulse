@@ -1,0 +1,142 @@
+name: Security Scanning & Hardening Gate
+
+on:
+  push:
+    branches: [Abdo, main]
+  pull_request:
+    branches: [Abdo, main]
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  secret-scan:
+    name: Gitleaks Secret Scanning
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scanner
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast-semgrep:
+    name: Semgrep Static Security Analysis (with SARIF)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Semgrep core gate (OWASP / JS / React / Python)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            semgrep/semgrep \
+            semgrep scan \
+            --config p/javascript \
+            --config p/react \
+            --config p/python \
+            --config p/owasp-top-ten \
+            --exclude dist \
+            --exclude node_modules \
+            --exclude .venv \
+            --sarif-output=semgrep-core.sarif \
+            --severity ERROR \
+            --error
+
+      - name: Upload Semgrep core SARIF to GitHub Code Scanning
+        if: always() && hashFiles('semgrep-core.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: semgrep-core.sarif
+          category: semgrep-core
+
+      - name: Run Semgrep deep audit (Secrets / SQLi / XSS)
+        continue-on-error: true
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            semgrep/semgrep \
+            semgrep scan \
+            --config p/secrets \
+            --config p/sql-injection \
+            --config p/xss \
+            --exclude dist \
+            --exclude node_modules \
+            --exclude .venv \
+            --sarif-output=semgrep-deep.sarif \
+            --severity WARNING \
+            --severity ERROR
+
+      - name: Upload Semgrep deep audit SARIF to GitHub Code Scanning
+        if: always() && hashFiles('semgrep-deep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: semgrep-deep.sarif
+          category: semgrep-deep
+
+  trivy-scan:
+    name: Trivy Vulnerability, Misconfig & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Trivy filesystem scanner (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          scanners: 'vuln,misconfig,secret'
+          severity: 'CRITICAL,HIGH,MEDIUM'
+          skip-dirs: 'node_modules,dist,.git,.venv'
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Upload Trivy SARIF to GitHub Code Scanning
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-fs
+
+  dependency-and-build-gate:
+    name: Frontend Audit, Build & Security Regression
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Audit frontend production dependencies
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Run frontend security & search tests
+        working-directory: frontend
+        run: node --test tests/admin-security-ux.test.mjs
+
+      - name: Build production frontend bundle
+        working-directory: frontend
+        run: npm run build

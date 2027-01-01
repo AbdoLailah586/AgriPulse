@@ -1,0 +1,45 @@
+name: AgriPulse CI (Backend & Frontend)
+
+on:
+  push:
+    branches: [Abdo, main]
+  pull_request:
+    branches: [Abdo, main]
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-ci:
+    name: Frontend Build & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: npm ci
+      - working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+      - working-directory: frontend
+        run: node --test tests/admin-security-ux.test.mjs
+      - working-directory: frontend
+        run: npm run build
+
+  backend-ci:
+    name: Python Backend Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e8f2f432563c7891 # v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-cloud.txt pytest
+      - name: Verify pure security, TOTP, upload & offline ML tests
+        run: pytest -v backend/tests/test_security_and_watchdog.py -k "not alert_dedupe and not totp_2fa_owner"

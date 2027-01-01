@@ -10,7 +10,7 @@ export const adminService = {
         try {
             const response = await apiClient.get(ENDPOINTS.PUBLIC.CONFIG);
             return response.data;
-        } catch (error) {
+        } catch {
             return { success: false, data: { customizations: {}, navItems: [] } };
         }
     },
@@ -25,8 +25,18 @@ export const adminService = {
         return response.data;
     },
 
+    listVisitorsPaginated: async (params = {}) => {
+        const response = await apiClient.get(ENDPOINTS.ADMIN.VISITORS_PAGINATED, { params });
+        return response.data;
+    },
+
     listUsers: async () => {
         const response = await apiClient.get(ENDPOINTS.ADMIN.USERS);
+        return response.data;
+    },
+
+    listUsersPaginated: async (params = {}) => {
+        const response = await apiClient.get(ENDPOINTS.ADMIN.USERS_PAGINATED, { params });
         return response.data;
     },
 
@@ -77,6 +87,36 @@ export const adminService = {
 
     getAuditLogs: async () => {
         const response = await apiClient.get(ENDPOINTS.ADMIN.AUDIT_LOGS);
+        return response.data;
+    },
+
+    getSecurityOverview: async () => {
+        const response = await apiClient.get(ENDPOINTS.ADMIN.SECURITY_OVERVIEW);
+        return response.data;
+    },
+
+    resolveSecurityAlert: async (alertId) => {
+        const response = await apiClient.patch(ENDPOINTS.ADMIN.SECURITY_RESOLVE(alertId));
+        return response.data;
+    },
+
+    updateBreachStatus: async (reportId, payload) => {
+        const response = await apiClient.patch(ENDPOINTS.ADMIN.SECURITY_BREACH(reportId), payload);
+        return response.data;
+    },
+
+    getWhatsAppOverview: async () => {
+        const response = await apiClient.get(ENDPOINTS.ADMIN.WHATSAPP_OVERVIEW);
+        return response.data;
+    },
+
+    saveWhatsAppConfig: async (payload) => {
+        const response = await apiClient.put(ENDPOINTS.ADMIN.WHATSAPP_CONFIG, payload);
+        return response.data;
+    },
+
+    testWhatsAppAlert: async (payload = {}) => {
+        const response = await apiClient.post(ENDPOINTS.ADMIN.WHATSAPP_TEST, payload);
         return response.data;
     },
 

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Layers, Search, FileText, RefreshCw, Cpu } from 'lucide-react';
 import { pumpService } from '../services/api';
+import { TableSkeleton } from '../components/Skeletons';
 
 const PumpAssetsPage = () => {
     const [pumps, setPumps] = useState([]);
@@ -80,7 +81,9 @@ const PumpAssetsPage = () => {
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 <div className="lg:col-span-5 bg-white border border-[#E6E5DC] rounded-lg p-4 shadow-sm divide-y divide-[#F6F5EF] max-h-[700px] overflow-y-auto">
-                    {filtered.length === 0 ? (
+                    {loading && filtered.length === 0 ? (
+                        <TableSkeleton rows={4} />
+                    ) : filtered.length === 0 ? (
                         <div className="p-10 text-center text-xs text-[#858A80] space-y-2">
                             <Cpu size={24} className="mx-auto text-[#858A80]" />
                             <div className="font-bold text-[#173F35]">0 Pump Assets Registered</div>

@@ -1,12 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Cookie, ShieldCheck, X } from 'lucide-react';
 import analyticsService from '../services/api/analyticsService';
 import { useSiteConfig } from '../context/SiteConfigContext';
 
 /**
- * First-party cookie, acquisition source, and page-dwell time tracker.
- * Runs for ALL visitors (anonymous guests and authenticated users) across every route.
+ * Explicit Opt-In cookie consent banner, consented GA4 loader, and first-party dwell analytics.
+ * Zero analytics cookies or tracking requests execute until the user clicks "Accept All Cookies".
  */
 export default function VisitorTracker() {
     const location = useLocation();
@@ -21,12 +21,33 @@ export default function VisitorTracker() {
     const [consentState, setConsentState] = useState(() => analyticsService.getCookieConsent());
 
     const trackingEnabled = customizations?.enableCookieTracker !== false;
+    const isConsented = trackingEnabled && consentState === 'ACCEPTED';
     const showBanner = trackingEnabled && customizations?.cookieBannerEnabled !== false && consentState === 'PENDING';
 
+    // Load GA4 ONLY after explicit user opt-in and when valid G-* measurement ID is configured
     useEffect(() => {
-        if (!trackingEnabled) return;
+        const gaId = String(customizations?.customConfig?.ga4MeasurementId || '').trim();
+        if (!isConsented || !/^G-[A-Z0-9]+$/i.test(gaId) || typeof document === 'undefined') return;
+        if (document.getElementById('agripulse-ga4-script')) {
+            window.gtag?.('config', gaId, { page_path: location.pathname });
+            return;
+        }
+        const script = document.createElement('script');
+        script.id = 'agripulse-ga4-script';
+        script.async = true;
+        script.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
+        document.head.appendChild(script);
+        window.dataLayer = window.dataLayer || [];
+        window.gtag = function gtag() {
+            window.dataLayer.push(arguments);
+        };
+        window.gtag('js', new Date());
+        window.gtag('config', gaId, { anonymize_ip: true, page_path: location.pathname });
+    }, [isConsented, customizations?.customConfig?.ga4MeasurementId, location.pathname]);
 
-        // Flush previous route dwell time if route actually changed
+    useEffect(() => {
+        if (!isConsented) return;
+
         const prev = activeRouteRef.current;
         const currentFullPath = `${location.pathname}${location.search || ''}`;
 
@@ -35,7 +56,6 @@ export default function VisitorTracker() {
             analyticsService.trackPageLeave(prev.path, prev.title, elapsedSec, false);
         }
 
-        // Start timing new route and record page_view immediately
         const pageTitle = (typeof document !== 'undefined' && document.title) || currentFullPath;
         activeRouteRef.current = {
             path: currentFullPath,
@@ -43,10 +63,10 @@ export default function VisitorTracker() {
             enteredAt: Date.now(),
         };
         analyticsService.trackPageView(currentFullPath, pageTitle);
-    }, [location.pathname, location.search, trackingEnabled]);
+    }, [location.pathname, location.search, isConsented]);
 
     useEffect(() => {
-        if (!trackingEnabled) return;
+        if (!isConsented) return;
 
         const handleVisibilityOrUnload = () => {
             const cur = activeRouteRef.current;
@@ -75,18 +95,20 @@ export default function VisitorTracker() {
             window.removeEventListener('beforeunload', handleVisibilityOrUnload);
             document.removeEventListener('visibilitychange', onVisibility);
         };
-    }, [trackingEnabled]);
+    }, [isConsented]);
 
     const handleChoice = (choice) => {
         const next = analyticsService.setCookieConsent(choice);
         setConsentState(next);
-        analyticsService.trackAction(`cookie_consent_${choice.toLowerCase()}`, location.pathname, { choice: next });
+        if (next === 'ACCEPTED') {
+            analyticsService.trackPageView(`${location.pathname}${location.search || ''}`, document.title);
+        }
     };
 
     if (!showBanner) return null;
 
     return (
-        <div className="fixed bottom-16 md:bottom-4 right-3 left-3 md:left-auto md:max-w-md z-50 animate-fadeIn">
+        <aside aria-label="Cookie consent notice" className="fixed bottom-16 md:bottom-4 right-3 left-3 md:left-auto md:max-w-md z-50 animate-fadeIn">
             <div className="bg-[#102D27] text-white border border-[#2B6658] rounded-2xl shadow-2xl p-4">
                 <div className="flex items-start gap-3">
                     <div className="w-9 h-9 rounded-xl bg-[#1C4B40] text-[#C7F36B] flex items-center justify-center shrink-0 mt-0.5">
@@ -96,20 +118,23 @@ export default function VisitorTracker() {
                         <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-extrabold text-[#C7F36B] tracking-tight flex items-center gap-1.5">
                                 <ShieldCheck size={13} />
-                                First-Party Telemetry & Cookies
+                                First-Party Telemetry & Privacy
                             </span>
                             <button
                                 type="button"
                                 onClick={() => handleChoice('ESSENTIAL_ONLY')}
                                 className="text-[#A0ABA4] hover:text-white p-0.5"
-                                aria-label="Dismiss cookie notice"
+                                aria-label="Reject non-essential cookies"
                             >
                                 <X size={14} />
                             </button>
                         </div>
                         <p className="text-[0.72rem] text-[#DCE7D8] leading-relaxed mt-1">
                             {customizations?.cookieBannerText ||
-                                'We use first-party session cookies & anonymous page telemetry to monitor system reliability, diagnose faults, and understand visitor journeys.'}
+                                'Analytics remain off until you accept. Essential security only by default.'}{' '}
+                            <Link to="/privacy" className="underline text-[#C7F36B] font-semibold">
+                                Privacy Policy
+                            </Link>
                         </p>
                         <div className="flex items-center gap-2 mt-3">
                             <button
@@ -130,6 +155,6 @@ export default function VisitorTracker() {
                     </div>
                 </div>
             </div>
-        </div>
+        </aside>
     );
 }

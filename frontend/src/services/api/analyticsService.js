@@ -1,5 +1,6 @@
 /**
- * AgriPulse First-Party Visitor, Cookie, Referrer & Page-Dwell Analytics Service
+ * AgriPulse First-Party Visitor, Referrer & Page-Dwell Analytics Service (Strict Explicit Opt-In)
+ * Non-essential cookies and analytics telemetry remain disabled until the user explicitly chooses "Accept All Cookies".
  */
 
 import { API_BASE_URL } from './config';
@@ -12,33 +13,29 @@ function generateUuid() {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
         return crypto.randomUUID();
     }
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-        const r = (Math.random() * 16) | 0;
-        const v = c === 'x' ? r : (r & 0x3) | 0x8;
-        return v.toString(16);
-    });
-}
-
-function readAllCookiesObject() {
-    const out = {};
-    if (typeof document === 'undefined' || !document.cookie) return out;
-    for (const part of document.cookie.split(';')) {
-        const idx = part.indexOf('=');
-        if (idx > 0) {
-            const k = part.slice(0, idx).trim();
-            const v = part.slice(idx + 1).trim();
-            try {
-                out[k] = decodeURIComponent(v);
-            } catch {
-                out[k] = v;
-            }
-        }
+    const bytes = new Uint8Array(16);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(bytes);
     }
-    return out;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function readCookie(name) {
-    return readAllCookiesObject()[name] || '';
+    if (typeof document === 'undefined' || !document.cookie) return '';
+    for (const part of document.cookie.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx > 0 && part.slice(0, idx).trim() === name) {
+            try {
+                return decodeURIComponent(part.slice(idx + 1).trim());
+            } catch {
+                return part.slice(idx + 1).trim();
+            }
+        }
+    }
+    return '';
 }
 
 function writeCookie(name, value, days = 365) {
@@ -48,31 +45,67 @@ function writeCookie(name, value, days = 365) {
     document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/; SameSite=Lax${secure}`;
 }
 
+function deleteCookie(name) {
+    if (typeof document === 'undefined') return;
+    document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/; SameSite=Lax`;
+}
+
+export function getCookieConsent() {
+    try {
+        return localStorage.getItem(CONSENT_STORAGE_KEY) || readCookie(CONSENT_STORAGE_KEY) || 'PENDING';
+    } catch {
+        return 'PENDING';
+    }
+}
+
+export function hasAnalyticsConsent() {
+    return getCookieConsent() === 'ACCEPTED';
+}
+
+export function setCookieConsent(status) {
+    const val = status === 'ACCEPTED' ? 'ACCEPTED' : 'ESSENTIAL_ONLY';
+    try {
+        localStorage.setItem(CONSENT_STORAGE_KEY, val);
+    } catch {}
+    writeCookie(CONSENT_STORAGE_KEY, val, 365);
+
+    if (val !== 'ACCEPTED') {
+        // Purge non-essential tracking cookie when rejected
+        deleteCookie(VISITOR_COOKIE_NAME);
+        try {
+            localStorage.removeItem(VISITOR_COOKIE_NAME);
+            sessionStorage.removeItem(SESSION_STORAGE_KEY);
+        } catch {}
+    }
+    return val;
+}
+
 export function getOrCreateVisitorCookieId() {
+    if (!hasAnalyticsConsent()) return '';
     let vid = readCookie(VISITOR_COOKIE_NAME);
     if (!vid) {
         try {
             vid = localStorage.getItem(VISITOR_COOKIE_NAME) || '';
-        } catch (e) {}
+        } catch {}
     }
     if (!vid) {
         vid = `vid_${generateUuid()}`;
     }
-    writeCookie(VISITOR_COOKIE_NAME, vid, 365);
+    writeCookie(VISITOR_COOKIE_NAME, vid, 180);
     try {
         localStorage.setItem(VISITOR_COOKIE_NAME, vid);
-    } catch (e) {}
+    } catch {}
     return vid;
 }
 
 export function getOrCreateSessionMeta() {
-    if (typeof window === 'undefined') {
-        return { sessionId: generateUuid(), referrer: '', landingUrl: '' };
+    if (typeof window === 'undefined' || !hasAnalyticsConsent()) {
+        return { sessionId: '', referrer: '', landingUrl: '' };
     }
     try {
         const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
         if (raw) return JSON.parse(raw);
-    } catch (e) {}
+    } catch {}
 
     const urlParams = new URLSearchParams(window.location.search || '');
     const meta = {
@@ -87,53 +120,37 @@ export function getOrCreateSessionMeta() {
     };
     try {
         sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(meta));
-    } catch (e) {}
+    } catch {}
     return meta;
 }
 
 function saveServerSessionId(sid) {
-    if (!sid || typeof window === 'undefined') return;
+    if (!sid || typeof window === 'undefined' || !hasAnalyticsConsent()) return;
     try {
         const cur = getOrCreateSessionMeta();
         if (cur.sessionId !== sid) {
             cur.sessionId = sid;
             sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(cur));
         }
-    } catch (e) {}
-}
-
-export function getCookieConsent() {
-    try {
-        return localStorage.getItem(CONSENT_STORAGE_KEY) || readCookie(CONSENT_STORAGE_KEY) || 'PENDING';
-    } catch (e) {
-        return 'PENDING';
-    }
-}
-
-export function setCookieConsent(status) {
-    const val = status === 'ACCEPTED' ? 'ACCEPTED' : 'ESSENTIAL_ONLY';
-    try {
-        localStorage.setItem(CONSENT_STORAGE_KEY, val);
-    } catch (e) {}
-    writeCookie(CONSENT_STORAGE_KEY, val, 365);
-    return val;
+    } catch {}
 }
 
 function sendAnalyticsPayload(payload, useBeacon = false) {
+    if (!hasAnalyticsConsent()) return;
     const endpoint = `${API_BASE_URL}/analytics/track`;
     const body = JSON.stringify(payload);
     if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
         try {
             const blob = new Blob([body], { type: 'application/json' });
             if (navigator.sendBeacon(endpoint, blob)) return;
-        } catch (e) {}
+        } catch {}
     }
 
     const headers = { 'Content-Type': 'application/json' };
     try {
         const token = localStorage.getItem('token');
         if (token) headers.Authorization = `Bearer ${token}`;
-    } catch (e) {}
+    } catch {}
 
     if (typeof fetch === 'function') {
         fetch(endpoint, { method: 'POST', headers, body, keepalive: true })
@@ -152,7 +169,7 @@ function buildBaseEnvelope() {
     try {
         const u = JSON.parse(localStorage.getItem('user') || 'null');
         userId = u?.id || null;
-    } catch (e) {}
+    } catch {}
 
     return {
         visitor_cookie_id: vid,
@@ -168,17 +185,19 @@ function buildBaseEnvelope() {
         screen_resolution: typeof window !== 'undefined' && window.screen ? `${window.screen.width}x${window.screen.height}` : '',
         language: typeof navigator !== 'undefined' ? navigator.language : '',
         timezone: typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : '',
-        cookie_consent: getCookieConsent().toLowerCase(),
-        cookies: readAllCookiesObject(),
+        cookie_consent: 'accepted',
+        cookies: vid ? { agripulse_vid: vid } : {},
     };
 }
 
 export const analyticsService = {
     getVisitorCookieId: getOrCreateVisitorCookieId,
     getCookieConsent,
+    hasAnalyticsConsent,
     setCookieConsent,
 
     trackPageView: (pagePath, pageTitle = '') => {
+        if (!hasAnalyticsConsent()) return;
         sendAnalyticsPayload({
             ...buildBaseEnvelope(),
             event_type: 'pageview',
@@ -189,6 +208,7 @@ export const analyticsService = {
     },
 
     trackPageLeave: (pagePath, pageTitle, durationSeconds, useBeacon = false) => {
+        if (!hasAnalyticsConsent()) return;
         const cleanDuration = Math.max(1, Math.round(Number(durationSeconds) || 0));
         sendAnalyticsPayload(
             {
@@ -203,6 +223,7 @@ export const analyticsService = {
     },
 
     trackAction: (actionName, pagePath = '/', actionMeta = {}) => {
+        if (!hasAnalyticsConsent()) return;
         sendAnalyticsPayload({
             ...buildBaseEnvelope(),
             event_type: 'action',

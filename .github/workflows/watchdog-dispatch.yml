@@ -1,0 +1,97 @@
+name: Emergency Watchdog Dispatch
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'Alert source that triggered this emergency check'
+        required: false
+        default: 'manual'
+      severity:
+        description: 'Alert severity'
+        required: false
+        default: 'critical'
+      summary:
+        description: 'Short summary of the incident'
+        required: false
+        default: ''
+      alert_id:
+        description: 'system_alerts ID if available'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  emergency-triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe live AgriPulse Railway watchdog and send WhatsApp alert
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          WHATSAPP_PRO_URL: ${{ secrets.WHATSAPP_PRO_URL || secrets.WHATSAPP_CRM_URL }}
+          WHATSAPP_PRO_EMAIL: ${{ secrets.WHATSAPP_PRO_EMAIL || secrets.WHATSAPP_CRM_EMAIL }}
+          WHATSAPP_PRO_PASSWORD: ${{ secrets.WHATSAPP_PRO_PASSWORD || secrets.WHATSAPP_CRM_PASSWORD }}
+          ADMIN_WHATSAPP_TO: ${{ secrets.ADMIN_WHATSAPP_TO || secrets.WHATSAPP_CRM_TO }}
+          EVENT_SOURCE: ${{ github.event.inputs.source }}
+          EVENT_SEVERITY: ${{ github.event.inputs.severity }}
+          EVENT_SUMMARY: ${{ github.event.inputs.summary }}
+        run: |
+          node --input-type=module - <<'EOF'
+          const watchdogUrl = 'https://agripulse-production-b71c44e1.up.railway.app/api/store?cron=watchdog-status';
+          let siteOk = false;
+          let siteStatusText = 'جاري التحقق من حالة الخادم وقاعدة البيانات';
+          let alertCount = 0;
+
+          if (process.env.CRON_SECRET) {
+            try {
+              const res = await fetch(watchdogUrl, {
+                headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` },
+                signal: AbortSignal.timeout(15000)
+              });
+              const data = await res.json().catch(() => null);
+              if (res.ok && data?.ok) {
+                siteOk = true;
+                siteStatusText = 'الخادم وقاعدة البيانات شغالين تمام ✅';
+                alertCount = Array.isArray(data.openAlerts) ? data.openAlerts.length : 0;
+              } else {
+                siteStatusText = 'في مشكلة محتاجة فحص في الخادم أو قاعدة البيانات ⚠️';
+              }
+            } catch {
+              siteStatusText = 'الخادم بطيء أو ماردش في الوقت المحدد ⚠️';
+            }
+          }
+
+          const badge = siteOk ? '🟡 *متابعة فورية — AgriPulse*' : '🚨 *خطر عاجل — AgriPulse*';
+          const text = [
+            badge,
+            `*التفاصيل:* ${process.env.EVENT_SUMMARY || process.env.EVENT_SOURCE || 'تنبيه مهم في التشغيل'}`,
+            `*حالة المنصة الآن:* ${siteStatusText}`,
+            alertCount > 0 ? `*تنبيهات مفتوحة حالياً:* ${alertCount}` : '*تنبيهات مفتوحة:* مفيش',
+            `*الخطوة الجاية:* المراقب الساعي هيتابع ويبلغك بأي تطورات.`
+          ].join('\n');
+
+          console.log(text);
+
+          const baseRaw = (process.env.WHATSAPP_PRO_URL || '').trim().replace(/\/+$/, '');
+          const base = baseRaw && !/^https?:\/\//i.test(baseRaw) ? `https://${baseRaw}` : baseRaw;
+          if (base && process.env.WHATSAPP_PRO_EMAIL && process.env.WHATSAPP_PRO_PASSWORD && process.env.ADMIN_WHATSAPP_TO) {
+            const loginRes = await fetch(`${base}/api/auth/login`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ email: process.env.WHATSAPP_PRO_EMAIL, password: process.env.WHATSAPP_PRO_PASSWORD }),
+              signal: AbortSignal.timeout(8000)
+            });
+            const loginData = await loginRes.json().catch(() => null);
+            if (loginData?.token) {
+              await fetch(`${base}/api/send`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${loginData.token}` },
+                body: JSON.stringify({ to: process.env.ADMIN_WHATSAPP_TO, text }),
+                signal: AbortSignal.timeout(8000)
+              });
+            }
+          }
+          EOF

@@ -569,3 +569,107 @@ CREATE TABLE IF NOT EXISTS esp32_devices (
     last_seen_at TIMESTAMPTZ DEFAULT NOW(),
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- =====================================================================
+-- 19. PRODUCTION SECURITY, 2FA, GOOGLE AUTH, WATCHDOG & DSAR COMPLIANCE
+-- =====================================================================
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_pending_secret VARCHAR(255);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(128);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(32) DEFAULT 'local';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(500);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_analytics BOOLEAN DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_marketing BOOLEAN DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_ai_training BOOLEAN DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_confirmed BOOLEAN DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS age_confirmed_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub);
+CREATE INDEX IF NOT EXISTS idx_work_orders_created ON work_orders(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_action_time ON audit_logs(action, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_visitor_sessions_consent ON visitor_sessions(cookie_consent);
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash VARCHAR(128) UNIQUE NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pwd_reset_user ON password_reset_tokens(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS security_rate_limits (
+    rate_key VARCHAR(180) PRIMARY KEY,
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    blocked_until TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS system_alerts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source VARCHAR(80) NOT NULL,
+    severity VARCHAR(20) NOT NULL DEFAULT 'warn' CHECK (severity IN ('info', 'warn', 'error', 'critical')),
+    title VARCHAR(255) NOT NULL,
+    summary_ar TEXT,
+    details_json JSONB DEFAULT '{}'::jsonb,
+    dedupe_key VARCHAR(160),
+    is_resolved BOOLEAN DEFAULT FALSE,
+    resolved_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    resolved_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_alerts_open ON system_alerts(is_resolved, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_system_alerts_dedupe ON system_alerts(dedupe_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS data_breach_reports (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    reporter_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    reporter_email VARCHAR(255) NOT NULL,
+    reporter_name VARCHAR(150),
+    category VARCHAR(80) NOT NULL DEFAULT 'suspected_leak',
+    description TEXT NOT NULL,
+    affected_scope TEXT DEFAULT '',
+    status VARCHAR(30) NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'INVESTIGATING', 'CONTAINED', 'RESOLVED', 'FALSE_ALARM')),
+    sla_deadline_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '48 hours'),
+    admin_notes TEXT DEFAULT '',
+    handled_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_breach_reports_status ON data_breach_reports(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS background_jobs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    job_type VARCHAR(60) NOT NULL,
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status VARCHAR(30) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'retry', 'completed', 'skipped', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    dedupe_key VARCHAR(160),
+    last_error TEXT,
+    scheduled_for TIMESTAMPTZ DEFAULT NOW(),
+    processed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_bg_jobs_status ON background_jobs(status, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS whatsapp_notifications (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    recipient VARCHAR(64) NOT NULL,
+    category VARCHAR(80) NOT NULL DEFAULT 'alert',
+    message_preview TEXT,
+    dedupe_key VARCHAR(160),
+    status VARCHAR(30) NOT NULL DEFAULT 'sent',
+    error_message TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_wa_notif_dedupe ON whatsapp_notifications(dedupe_key, created_at DESC);
+

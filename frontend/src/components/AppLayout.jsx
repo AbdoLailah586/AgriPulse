@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Outlet } from 'react-router-dom';
+import { Link, Outlet } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import TopNavbar from './TopNavbar';
 import MobileBottomNav from './MobileBottomNav';
@@ -17,8 +17,14 @@ const AppLayout = () => {
     const [isMoreOpen, setIsMoreOpen] = useState(false);
     const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
 
+    const legal = customizations?.customConfig?.legalInfo || {};
+
     return (
         <div className="min-h-screen bg-[#F6F5EF] flex flex-col md:flex-row relative">
+            <a href="#main-content" className="sr-only sr-only-focusable">
+                Skip to main content
+            </a>
+
             <Sidebar
                 isCollapsed={isSidebarCollapsed}
                 onToggleCollapse={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
@@ -56,7 +62,7 @@ const AppLayout = () => {
                     onOpenOnboarding={() => setIsOnboardingOpen(true)}
                 />
 
-                <main className="flex-1 p-4 sm:p-6 md:p-8 pb-24 md:pb-8 overflow-y-auto">
+                <main id="main-content" className="flex-1 p-4 sm:p-6 md:p-8 pb-24 md:pb-8 overflow-y-auto">
                     <Outlet
                         context={{
                             selectedSector,
@@ -65,6 +71,20 @@ const AppLayout = () => {
                             onOpenOnboarding: () => setIsOnboardingOpen(true),
                         }}
                     />
+
+                    {/* Legal, Compliance & 48h Breach Box Footer */}
+                    <footer className="mt-10 pt-4 border-t border-[#E6E5DC] text-[0.7rem] text-[#858A80] flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-3">
+                            <span>{customizations?.footerText || 'AgriPulse Smart Irrigation Platform'}</span>
+                            {legal.commercialRegister && <span>CR: {legal.commercialRegister}</span>}
+                            {legal.taxId && <span>Tax ID: {legal.taxId}</span>}
+                        </div>
+                        <div className="flex items-center gap-3 font-semibold text-[#173F35]">
+                            <Link to="/privacy" className="hover:underline">Privacy & 48h Security Report</Link>
+                            <Link to="/terms" className="hover:underline">Terms</Link>
+                            <Link to="/settings" className="hover:underline">DSAR / My Data</Link>
+                        </div>
+                    </footer>
                 </main>
             </div>
 

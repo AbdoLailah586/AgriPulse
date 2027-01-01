@@ -309,3 +309,67 @@ html, body {
 ::-webkit-scrollbar-thumb:hover {
   background-color: rgba(23, 63, 53, 0.4);
 }
+
+/* =========================================================
+   ACCESSIBILITY (WCAG 2.2 AA), SKELETON SHIMMER & ADMIN DARK MODE
+   ========================================================= */
+
+:focus-visible {
+  outline: 2px solid #173F35;
+  outline-offset: 2px;
+}
+
+.sr-only-focusable:focus {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 9999;
+  width: auto;
+  height: auto;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: #173F35;
+  color: #C7F36B;
+  font-weight: 700;
+  font-size: 12px;
+  clip: auto;
+}
+
+@keyframes agri-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.agri-skeleton-block {
+  background: linear-gradient(90deg, #E8E7DF 25%, #F4F3EC 50%, #E8E7DF 75%);
+  background-size: 200% 100%;
+  animation: agri-shimmer 1.5s infinite linear;
+}
+
+/* Dark mode skeleton colors: Gray 800 (#1f2937) base & Gray 700 (#374151) highlight */
+[data-theme="dark"] .agri-skeleton-block,
+.agri-admin-dark-shell .agri-skeleton-block {
+  background: linear-gradient(90deg, #1f2937 25%, #374151 50%, #1f2937 75%);
+  background-size: 200% 100%;
+}
+
+/* Eye-comfort scoped dark filter for /admin workspace matching joe-store pattern */
+.agri-admin-dark-shell {
+  filter: invert(0.93) hue-rotate(180deg);
+  background-color: #FAF9F5;
+}
+
+.agri-admin-dark-shell img,
+.agri-admin-dark-shell svg,
+.agri-admin-dark-shell canvas {
+  filter: invert(1) hue-rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agri-skeleton-block,
+  .animate-pulse,
+  .animate-spin,
+  .animate-float-gentle {
+    animation: none !important;
+  }
+}

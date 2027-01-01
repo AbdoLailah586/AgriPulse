@@ -15,6 +15,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -39,7 +40,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -50,6 +51,25 @@ if str(ROOT_DIR) not in sys.path:
 load_dotenv(ROOT_DIR / ".env")
 
 from backend.database.db import db
+from backend.monitoring import (
+    format_plain_arabic_alert,
+    record_operational_alert,
+    resolve_whatsapp_config,
+    send_whatsapp_via_pro,
+)
+from backend.security import (
+    can_access_section,
+    generate_totp_secret,
+    is_full_admin,
+    is_operator,
+    safe_token_matches,
+    sanitize_customizations_for_public,
+    totp_otpauth_uri,
+    validate_password_strength,
+    validate_uploaded_image,
+    verify_google_id_token,
+    verify_totp_code,
+)
 from cv.correlator import correlate_vision_with_hydraulics
 from cv.inference import vision_engine
 from ml.src.ml_config import CRITICAL_THRESHOLD, MODEL_CONFIG, WARNING_THRESHOLD
@@ -91,10 +111,11 @@ async def lifespan(app: FastAPI):
     logger.info("AgriPulse Unified Gateway shutting down.")
 
 
-AUTH_SECRET = os.getenv("AUTH_SECRET") or hashlib.sha256(
-    (os.getenv("DATABASE_URL") or "agripulse-v3-secret").encode("utf-8")
+AUTH_SECRET = (os.getenv("AUTH_SECRET") or "").strip() or hashlib.sha256(
+    (os.getenv("DATABASE_URL") or secrets.token_hex(32)).encode("utf-8")
 ).hexdigest()
-TOKEN_TTL_SECONDS = 7 * 24 * 3600
+TOKEN_TTL_SECONDS = int(os.getenv("TOKEN_TTL_SECONDS", str(24 * 3600)))
+TOTP_CHALLENGE_TTL_SECONDS = 300
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -106,14 +127,17 @@ def _b64url_decode(txt: str) -> bytes:
     return base64.urlsafe_b64decode(txt + pad)
 
 
-def create_access_token(user: Dict[str, Any]) -> str:
+def create_access_token(user: Dict[str, Any], purpose: str = "session", ttl_seconds: Optional[int] = None) -> str:
     header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    ttl = ttl_seconds if ttl_seconds is not None else TOKEN_TTL_SECONDS
     payload_dict = {
         "sub": user["id"],
         "email": user["email"],
         "role": user.get("role", "RELIABILITY_ENGINEER"),
+        "tv": int(user.get("tokenVersion") or 1),
+        "purpose": purpose,
         "iat": int(time.time()),
-        "exp": int(time.time()) + TOKEN_TTL_SECONDS,
+        "exp": int(time.time()) + ttl,
     }
     payload = _b64url_encode(json.dumps(payload_dict, separators=(",", ":")).encode("utf-8"))
     signing_input = f"{header}.{payload}".encode("ascii")
@@ -121,7 +145,7 @@ def create_access_token(user: Dict[str, Any]) -> str:
     return f"{header}.{payload}.{_b64url_encode(sig)}"
 
 
-def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
+def decode_access_token(token: str, expected_purpose: str = "session") -> Optional[Dict[str, Any]]:
     try:
         parts = (token or "").strip().split(".")
         if len(parts) != 3:
@@ -134,6 +158,8 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
+        if str(payload.get("purpose") or "session") != expected_purpose:
+            return None
         return payload
     except Exception:
         return None
@@ -143,21 +169,25 @@ def get_current_user_optional(authorization: Optional[str] = Header(default=None
     if not authorization or not authorization.lower().startswith("bearer "):
         return None
     token = authorization.split(" ", 1)[1].strip()
-    claims = decode_access_token(token)
+    claims = decode_access_token(token, expected_purpose="session")
     if not claims or not claims.get("sub"):
         return None
     if db.is_configured:
         try:
             user = db.get_user_by_id(claims["sub"])
-            if user and user.get("isActive", True):
-                return user
-            return None
+            if not user or not user.get("isActive", True):
+                return None
+            # Reject revoked tokens whenever password changed or logout-all was triggered
+            if int(user.get("tokenVersion") or 1) != int(claims.get("tv") or 1):
+                return None
+            return user
         except Exception as e:
             logger.warning(f"Auth lookup failed: {e}")
     return {
         "id": claims["sub"],
         "email": claims.get("email", ""),
         "role": claims.get("role", "VIEWER"),
+        "tokenVersion": int(claims.get("tv") or 1),
         "isActive": True,
     }
 
@@ -168,11 +198,44 @@ def require_current_user(user: Optional[Dict[str, Any]] = Depends(get_current_us
     return user
 
 
-def require_admin(user: Dict[str, Any] = Depends(require_current_user)) -> Dict[str, Any]:
-    role = str(user.get("role") or "").upper()
-    if role not in ("SUPER_ADMIN", "OPERATIONS_ADMIN", "ADMIN"):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator privileges required.")
+def require_operator(user: Dict[str, Any] = Depends(require_current_user)) -> Dict[str, Any]:
+    if not is_operator(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Operator privileges required.")
     return user
+
+
+def require_admin(user: Dict[str, Any] = Depends(require_current_user)) -> Dict[str, Any]:
+    if is_full_admin(user):
+        return user
+    perms = user.get("permissions") or {}
+    if perms.get("canAccessAdmin"):
+        return user
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator privileges required.")
+
+
+def require_full_admin(user: Dict[str, Any] = Depends(require_current_user)) -> Dict[str, Any]:
+    if not is_full_admin(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Full administrator privileges required.")
+    return user
+
+
+def require_admin_section(section: str):
+    def _checker(user: Dict[str, Any] = Depends(require_current_user)) -> Dict[str, Any]:
+        if not can_access_section(user, section):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Permission required for section '{section}'.")
+        return user
+    return _checker
+
+
+def _verify_cron_bearer(authorization: Optional[str]) -> None:
+    expected = (os.getenv("CRON_SECRET") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Watchdog secret not configured.")
+    provided = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        provided = authorization.split(" ", 1)[1].strip()
+    if not safe_token_matches(provided, expected):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid watchdog bearer token.")
 
 
 def _extract_client_ip(request: Request) -> str:
@@ -182,20 +245,64 @@ def _extract_client_ip(request: Request) -> str:
     return (request.client.host if request.client else "")[:64]
 
 
+def _resolve_allowed_origins() -> List[str]:
+    raw_env = os.getenv("ALLOWED_CORS_ORIGINS", "")
+    defaults = [
+        "https://agripulse-2026.vercel.app",
+        "https://agripulse-production-b71c44e1.up.railway.app",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ]
+    out = list(defaults)
+    for item in raw_env.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned and cleaned != "*" and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
 app = FastAPI(
     title="AgriPulse Unified API Gateway",
     description="Predictive Maintenance ML, Cognitive RAG Diagnostics, and Computer Vision Gateway for Smart Irrigation.",
-    version="3.0.0",
+    version="3.1.0",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_resolve_allowed_origins(),
+    allow_origin_regex=r"^https://agri-?pulse[a-z0-9-]*\.vercel\.app$",
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Device-Key", "X-Requested-With", "Accept"],
 )
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+    path = request.url.path or ""
+    if any(seg in path for seg in ("/auth", "/admin", "/system")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(Exception)
+async def safe_global_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled gateway exception on {request.url.path}: {type(exc).__name__}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"success": False, "detail": "An unexpected server error occurred. Please try again safely."},
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -286,12 +393,82 @@ class RegisterRequest(BaseModel):
     name: str
     email: str
     password: str
+    consentAnalytics: Optional[bool] = False
+    consentMarketing: Optional[bool] = False
+    consentAiTraining: Optional[bool] = False
+    birthConfirmed: Optional[bool] = True
+
+
+class GoogleAuthRequest(BaseModel):
+    credential: str
+
+
+class TotpVerifyRequest(BaseModel):
+    code: str
+    challengeToken: Optional[str] = None
+
+
+class PasswordResetRequest(BaseModel):
+    email: str
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    token: str
+    newPassword: str
+
+
+class ConsentsUpdateRequest(BaseModel):
+    consentAnalytics: Optional[bool] = None
+    consentMarketing: Optional[bool] = None
+    consentAiTraining: Optional[bool] = None
+    birthConfirmed: Optional[bool] = None
+
+
+class ClientErrorReportRequest(BaseModel):
+    kind: str = "error"
+    path: str = "/"
+    message: str = ""
+    lcpMs: Optional[float] = None
+    isHidden: Optional[bool] = False
+    stackSummary: Optional[str] = None
+
+
+class BreachReportRequest(BaseModel):
+    reporterEmail: str
+    reporterName: Optional[str] = ""
+    category: str = "suspected_leak"
+    description: str
+    affectedScope: Optional[str] = ""
+
+
+class BreachReportUpdateRequest(BaseModel):
+    status: str
+    adminNotes: Optional[str] = ""
+
+
+class WhatsAppConfigUpdateRequest(BaseModel):
+    url: Optional[str] = None
+    email: Optional[str] = None
+    password: Optional[str] = None
+    adminPhone: Optional[str] = None
+    enabled: Optional[bool] = None
+    autoAlertCritical: Optional[bool] = None
+    autoAlertSecurity: Optional[bool] = None
+
+
+class WhatsAppTestRequest(BaseModel):
+    to: Optional[str] = None
+    message: Optional[str] = None
 
 
 class ProfileUpdateRequest(BaseModel):
     displayName: Optional[str] = None
     phone: Optional[str] = None
     settings: Optional[Dict[str, Any]] = None
+    consentAnalytics: Optional[bool] = None
+    consentMarketing: Optional[bool] = None
+    consentAiTraining: Optional[bool] = None
+    birthConfirmed: Optional[bool] = None
 
 
 class VisitorTrackRequest(BaseModel):
@@ -713,6 +890,26 @@ def predict_hybrid_rul(
 @api_router.post("/telemetry/ingest", status_code=status.HTTP_201_CREATED)
 async def ingest_telemetry(payload: TelemetryIngestPayload, request: Request):
     """Ingests ESP32 telemetry packet (Track A + Track B), runs ML + Model 3 RUL, saves to Neon DB, and broadcasts via WS."""
+    ip = _extract_client_ip(request)
+    expected_device_key = (os.getenv("DEVICE_INGEST_KEY") or "").strip()
+    if expected_device_key:
+        provided_key = request.headers.get("x-device-key") or ""
+        if not safe_token_matches(provided_key, expected_device_key):
+            record_operational_alert(
+                db,
+                source="security.invalidToken",
+                severity="critical",
+                title="Invalid ESP32 Device Key",
+                summary_ar="تم رصد محاولة إرسال قراءات بمفتاح جهاز غير صالح وتم رفضها.",
+                dedupe_key=f"devkey:{ip}",
+                dedupe_window_seconds=3600,
+                notify_admin=True,
+            )
+            raise HTTPException(status_code=401, detail="Invalid device ingestion key.")
+
+    gate = db.check_and_bump_rate_limit(f"ingest:{ip}", max_hits=180, window_seconds=60, block_seconds=120)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Telemetry rate limit exceeded.")
     reading = {
         "pump_id": payload.pump_id,
         "timestamp": payload.timestamp or datetime.now(timezone.utc),
@@ -792,19 +989,69 @@ async def ingest_telemetry(payload: TelemetryIngestPayload, request: Request):
     }
 
 
-# --- Auth Endpoints (Real Neon PostgreSQL + HMAC Token Auth) ---
+# --- Auth Endpoints (Neon PostgreSQL + HMAC Token Auth + Google OAuth + TOTP 2FA + DSAR) ---
 @api_router.post("/auth/login")
 def login(req: LoginRequest, request: Request):
     if not db.is_configured:
         raise HTTPException(status_code=503, detail="Database connection required for authentication.")
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"login:{ip}:{(req.email or '').strip().lower()}", max_hits=10, window_seconds=900, block_seconds=900)
+    if not gate["allowed"]:
+        record_operational_alert(
+            db,
+            source="auth.bruteForceBlocked",
+            severity="error",
+            title="Brute-force Login Protection Triggered",
+            summary_ar=f"تم إيقاف محاولات تسجيل دخول متكررة من نفس المصدر لمدة 15 دقيقة.",
+            dedupe_key=f"bf-login:{ip}",
+            dedupe_window_seconds=1800,
+            notify_admin=True,
+        )
+        raise HTTPException(status_code=429, detail="Too many login attempts. Please wait 15 minutes before retrying.")
+
     try:
         user = db.authenticate_user(req.email, req.password)
     except PermissionError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+
+    if user.get("totpEnabled"):
+        challenge = create_access_token(user, purpose="totp_challenge", ttl_seconds=TOTP_CHALLENGE_TTL_SECONDS)
+        return {"success": False, "requiresTotp": True, "code": "TOTP_REQUIRED", "challengeToken": challenge}
+
     token = create_access_token(user)
-    db.write_audit_log(user["id"], "USER_LOGIN", "users", user["id"], {"email": user["email"], "ip": _extract_client_ip(request)})
+    db.write_audit_log(user["id"], "USER_LOGIN", "users", user["id"], {"email": user["email"], "ip": ip})
+    return {"success": True, "token": token, "user": user}
+
+
+@api_router.post("/auth/google")
+def login_with_google(req: GoogleAuthRequest, request: Request):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required for Google Sign-In.")
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"google-auth:{ip}", max_hits=20, window_seconds=900, block_seconds=900)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Too many Google authentication requests.")
+    try:
+        identity = verify_google_id_token(req.credential)
+        user = db.authenticate_or_create_google_user(
+            google_sub=identity["google_sub"],
+            email=identity["email"],
+            full_name=identity["name"],
+            avatar_url=identity["avatar"],
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
+
+    if user.get("totpEnabled"):
+        challenge = create_access_token(user, purpose="totp_challenge", ttl_seconds=TOTP_CHALLENGE_TTL_SECONDS)
+        return {"success": False, "requiresTotp": True, "code": "TOTP_REQUIRED", "challengeToken": challenge}
+
+    token = create_access_token(user)
+    db.write_audit_log(user["id"], "USER_GOOGLE_LOGIN", "users", user["id"], {"email": user["email"], "ip": ip})
     return {"success": True, "token": token, "user": user}
 
 
@@ -812,6 +1059,10 @@ def login(req: LoginRequest, request: Request):
 def register(req: RegisterRequest, request: Request):
     if not db.is_configured:
         raise HTTPException(status_code=503, detail="Database connection required for registration.")
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"register:{ip}", max_hits=8, window_seconds=900, block_seconds=900)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Too many registration attempts. Please try later.")
     try:
         cfg = db.get_site_customizations()
         if not cfg.get("allowPublicSignup", True):
@@ -820,15 +1071,168 @@ def register(req: RegisterRequest, request: Request):
         raise
     except Exception:
         pass
-    if len((req.password or "").strip()) < 6:
-        raise HTTPException(status_code=422, detail="Password must be at least 6 characters.")
+    pw_error = validate_password_strength(req.password)
+    if pw_error:
+        raise HTTPException(status_code=422, detail=pw_error)
     try:
         user = db.register_user(name=req.name.strip(), email=req.email, password=req.password, role_name="RELIABILITY_ENGINEER")
+        if any([req.consentAnalytics, req.consentMarketing, req.consentAiTraining, req.birthConfirmed is not None]):
+            user = db.update_user_profile(user["id"], {
+                "consentAnalytics": bool(req.consentAnalytics),
+                "consentMarketing": bool(req.consentMarketing),
+                "consentAiTraining": bool(req.consentAiTraining),
+                "birthConfirmed": True if req.birthConfirmed is None else bool(req.birthConfirmed),
+            }) or user
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
     token = create_access_token(user)
-    db.write_audit_log(user["id"], "USER_REGISTER", "users", user["id"], {"email": user["email"], "ip": _extract_client_ip(request)})
+    db.write_audit_log(user["id"], "USER_REGISTER", "users", user["id"], {"email": user["email"], "ip": ip})
     return {"success": True, "token": token, "user": user}
+
+
+@api_router.post("/auth/logout-all")
+def logout_all_devices(request: Request, user: Dict[str, Any] = Depends(require_current_user)):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    new_ver = db.increment_token_version(user["id"])
+    db.write_audit_log(user["id"], "LOGOUT_ALL_DEVICES", "users", user["id"], {"tokenVersion": new_ver, "ip": _extract_client_ip(request)})
+    return {"success": True, "message": "All active sessions across all devices have been revoked.", "tokenVersion": new_ver}
+
+
+@api_router.post("/auth/password-reset/request")
+def request_password_reset(req: PasswordResetRequest, request: Request):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"pwd-reset:{ip}", max_hits=5, window_seconds=900, block_seconds=900)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Too many password reset requests. Please try again later.")
+    created = db.create_password_reset_token(req.email, ttl_minutes=20)
+    if created:
+        db.write_audit_log(created["userId"], "PWD_RESET_REQUEST", "users", created["userId"], {"ip": ip})
+    # Never expose token or confirm email existence in public API responses
+    return {"success": True, "message": "If an active account matches that email, a reset instruction was recorded."}
+
+
+@api_router.post("/auth/password-reset/confirm")
+def confirm_password_reset(req: PasswordResetConfirmRequest, request: Request):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"pwd-reset-confirm:{ip}", max_hits=8, window_seconds=900, block_seconds=900)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Too many reset attempts.")
+    pw_error = validate_password_strength(req.newPassword)
+    if pw_error:
+        raise HTTPException(status_code=422, detail=pw_error)
+    uid = db.consume_password_reset_token(req.token, req.newPassword)
+    if not uid:
+        raise HTTPException(status_code=400, detail="Reset token is invalid, expired, or already used.")
+    db.write_audit_log(uid, "PWD_RESET_COMPLETE", "users", uid, {"ip": ip})
+    return {"success": True, "message": "Password updated and all prior sessions revoked."}
+
+
+@api_router.post("/auth/totp/setup")
+def totp_setup(user: Dict[str, Any] = Depends(require_current_user)):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    secret = generate_totp_secret()
+    db.set_totp_pending_secret(user["id"], secret)
+    return {
+        "success": True,
+        "data": {
+            "secret": secret,
+            "otpauthUrl": totp_otpauth_uri(secret, user["email"]),
+            "enabled": bool(user.get("totpEnabled")),
+        },
+    }
+
+
+@api_router.post("/auth/totp/confirm")
+def totp_confirm(req: TotpVerifyRequest, user: Dict[str, Any] = Depends(require_current_user)):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    row = db.get_user_totp_row(user["id"])
+    pending = row.get("two_factor_pending_secret") if row else None
+    if not pending:
+        raise HTTPException(status_code=400, detail="No pending 2FA setup found. Start TOTP setup first.")
+    if not verify_totp_code(pending, req.code):
+        raise HTTPException(status_code=400, detail="Invalid 6-digit authenticator code.")
+    db.confirm_user_totp(user["id"], pending)
+    db.write_audit_log(user["id"], "TOTP_ENABLED", "users", user["id"], {})
+    return {"success": True, "message": "Two-factor authentication (TOTP) enabled cleanly."}
+
+
+@api_router.post("/auth/totp/verify-login")
+def totp_verify_login(req: TotpVerifyRequest, request: Request):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"totp-login:{ip}", max_hits=10, window_seconds=900, block_seconds=900)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Too many 2FA attempts. Wait 15 minutes.")
+    claims = decode_access_token(req.challengeToken or "", expected_purpose="totp_challenge")
+    if not claims or not claims.get("sub"):
+        raise HTTPException(status_code=401, detail="2FA challenge expired. Sign in again.")
+    row = db.get_user_totp_row(claims["sub"])
+    if not row or not row.get("two_factor_enabled") or not row.get("two_factor_secret"):
+        raise HTTPException(status_code=400, detail="TOTP is not active for this account.")
+    if not verify_totp_code(row["two_factor_secret"], req.code):
+        raise HTTPException(status_code=401, detail="Invalid 6-digit authenticator code.")
+    user = db.get_user_by_id(claims["sub"])
+    if not user or not user.get("isActive", True):
+        raise HTTPException(status_code=403, detail="Account is suspended.")
+    token = create_access_token(user)
+    db.write_audit_log(user["id"], "USER_LOGIN_2FA", "users", user["id"], {"ip": ip})
+    return {"success": True, "token": token, "user": user}
+
+
+@api_router.post("/auth/totp/disable")
+def totp_disable(req: TotpVerifyRequest, user: Dict[str, Any] = Depends(require_current_user)):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    row = db.get_user_totp_row(user["id"])
+    secret = row.get("two_factor_secret") if row else None
+    if not row or not row.get("two_factor_enabled") or not secret:
+        raise HTTPException(status_code=400, detail="Two-factor authentication is not enabled.")
+    if not verify_totp_code(secret, req.code):
+        raise HTTPException(status_code=400, detail="Current 6-digit TOTP code required to disable 2FA.")
+    db.disable_user_totp(user["id"])
+    db.write_audit_log(user["id"], "TOTP_DISABLED", "users", user["id"], {})
+    return {"success": True, "message": "Two-factor authentication disabled."}
+
+
+@api_router.get("/auth/my-data")
+def dsar_export_my_data(user: Dict[str, Any] = Depends(require_current_user)):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    data = db.export_user_dsar_data(user["id"])
+    if not data:
+        raise HTTPException(status_code=404, detail="User data not found.")
+    db.write_audit_log(user["id"], "DSAR_EXPORT", "users", user["id"], {})
+    return {"success": True, "data": data}
+
+
+@api_router.put("/auth/consents")
+def update_my_consents(req: ConsentsUpdateRequest, user: Dict[str, Any] = Depends(require_current_user)):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    updated = db.update_user_profile(user["id"], req.model_dump(exclude_unset=True))
+    db.write_audit_log(user["id"], "CONSENT_UPDATE", "users", user["id"], req.model_dump(exclude_unset=True))
+    return {"success": True, "user": updated or user}
+
+
+@api_router.delete("/auth/my-data")
+def dsar_delete_my_account(user: Dict[str, Any] = Depends(require_current_user)):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    try:
+        res = db.delete_or_anonymize_user_dsar(user["id"])
+        return {"success": True, **res}
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 @api_router.get("/auth/profile")
@@ -988,7 +1392,8 @@ def get_pump_rul(
 
 
 @api_router.post("/pumps/{pump_id}/control")
-def pump_control(pump_id: str, req: ControlRequest):
+def pump_control(pump_id: str, req: ControlRequest, request: Request, user: Dict[str, Any] = Depends(require_operator)):
+    db.write_audit_log(user["id"], "PUMP_CONTROL", "pumps", pump_id, {"action": req.action, "ip": _extract_client_ip(request)})
     return {
         "success": True,
         "message": f"Control command '{req.action}' dispatched to pump {pump_id} controller.",
@@ -998,31 +1403,34 @@ def pump_control(pump_id: str, req: ControlRequest):
 
 # --- Alerts ---
 @api_router.get("/alerts")
-def get_alerts(status: Optional[str] = Query("ALL"), limit: int = Query(20)):
+def get_alerts(status: Optional[str] = Query("ALL"), limit: int = Query(20, ge=1, le=200)):
     res = db.get_alerts(status_filter=status or "ALL", limit=limit)
     return {"success": True, **res}
 
 
 @api_router.patch("/alerts/{alert_id}/read")
-def mark_alert_read(alert_id: str):
+def mark_alert_read(alert_id: str, user: Dict[str, Any] = Depends(require_operator)):
     db.mark_alert_read(alert_id)
+    db.write_audit_log(user["id"], "ALERT_READ", "telemetry_alerts", alert_id, {})
     return {"success": True, "message": "Alert marked as read"}
 
 
 @api_router.patch("/alerts/read-all")
-def mark_all_alerts_read():
+def mark_all_alerts_read(user: Dict[str, Any] = Depends(require_operator)):
     db.mark_all_alerts_read()
+    db.write_audit_log(user["id"], "ALERTS_READ_ALL", "telemetry_alerts", "all", {})
     return {"success": True, "message": "All alerts marked as read"}
 
 
 @api_router.delete("/alerts/{alert_id}")
-def dismiss_alert(alert_id: str):
+def dismiss_alert(alert_id: str, user: Dict[str, Any] = Depends(require_operator)):
     db.dismiss_alert(alert_id)
+    db.write_audit_log(user["id"], "ALERT_DISMISS", "telemetry_alerts", alert_id, {})
     return {"success": True, "message": "Alert dismissed"}
 
 
 @api_router.post("/alerts/check")
-def trigger_alert_check():
+def trigger_alert_check(user: Dict[str, Any] = Depends(require_operator)):
     pumps = _safe_get_pumps()
     flagged = [p for p in pumps if p["status"] in ("WARNING", "CRITICAL")]
     return {
@@ -1041,16 +1449,18 @@ def get_work_orders(status: Optional[str] = Query(None), pumpId: Optional[str] =
 
 
 @api_router.post("/work-orders", status_code=status.HTTP_201_CREATED)
-def create_work_order(req: WorkOrderCreateRequest):
+def create_work_order(req: WorkOrderCreateRequest, user: Dict[str, Any] = Depends(require_operator)):
     created = db.create_work_order(req.model_dump())
+    db.write_audit_log(user["id"], "CREATE_WORK_ORDER", "work_orders", created.get("id", req.pumpId), {"pumpId": req.pumpId})
     return {"success": True, "message": "Work order created in Neon DB", "data": created}
 
 
 @api_router.put("/work-orders/{wo_id}")
-def update_work_order(wo_id: str, payload: Dict[str, Any]):
+def update_work_order(wo_id: str, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_operator)):
     updated = db.update_work_order(wo_id, payload)
     if not updated:
         raise HTTPException(status_code=404, detail="Work order not found")
+    db.write_audit_log(user["id"], "UPDATE_WORK_ORDER", "work_orders", wo_id, {"status": payload.get("status")})
     if str(payload.get("status", "")).upper() in ("COMPLETED", "VERIFIED", "CLOSED"):
         pid = updated.get("pumpId")
         if pid and pid in rul_registry.models:
@@ -1061,9 +1471,10 @@ def update_work_order(wo_id: str, payload: Dict[str, Any]):
 
 
 @api_router.delete("/work-orders/{wo_id}")
-def delete_work_order(wo_id: str):
+def delete_work_order(wo_id: str, user: Dict[str, Any] = Depends(require_operator)):
     if not db.delete_work_order(wo_id):
         raise HTTPException(status_code=404, detail="Work order not found")
+    db.write_audit_log(user["id"], "DELETE_WORK_ORDER", "work_orders", wo_id, {})
     return {"success": True, "message": f"Work order {wo_id} deleted"}
 
 
@@ -1127,6 +1538,7 @@ def list_rag_documents():
 # --- Computer Vision Crop & Fruit Scan Endpoints ---
 @api_router.post("/crop-scan")
 async def crop_scan(
+    request: Request,
     file: Optional[UploadFile] = File(None),
     image: Optional[UploadFile] = File(None),
     task: str = Form("leaf"),
@@ -1140,13 +1552,31 @@ async def crop_scan(
     """
     Runs real ONNX Runtime Computer Vision inference (`leaf` 38-class PlantVillage or
     `ripeness` multi-fruit model) and fuses output with pump hydraulics & ESP32 field sensors.
-    Accepts either `file` or `image` multipart field.
+    Accepts either `file` or `image` multipart field (JPEG/PNG/WEBP up to 10MB).
     """
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"crop-scan:{ip}", max_hits=40, window_seconds=300, block_seconds=300)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Upload rate limit exceeded. Please wait before uploading more scans.")
+
     upload = file or image
     if upload is None:
         raise HTTPException(status_code=422, detail="No image uploaded (expected 'file' or 'image' field)")
 
     img_bytes = await upload.read()
+    try:
+        validate_uploaded_image(img_bytes, upload.content_type, upload.filename)
+    except ValueError as e:
+        record_operational_alert(
+            db,
+            source="security.uploadBlocked",
+            severity="warn",
+            title="Blocked Invalid Image Upload",
+            summary_ar=f"تم رفض رفع ملف غير مطابق للمواصفات في فحص المحاصيل: {e}",
+            dedupe_key=f"upload:{ip}",
+            dedupe_window_seconds=1800,
+        )
+        raise HTTPException(status_code=422, detail=str(e))
     vision_out = vision_engine.predict(img_bytes, task=task)
 
     pumps = _safe_get_pumps()
@@ -1309,30 +1739,155 @@ def get_crop_scan_benchmarks():
     }
 
 
-# --- Settings ---
+# --- Settings (Redacted Public Read, Strict Admin Write) ---
+def _redact_settings_for_caller(data: Dict[str, Any], caller: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if is_full_admin(caller):
+        return data
+    redacted = dict(data)
+    redacted.pop("alertEmail", None)
+    redacted.pop("webhookUrl", None)
+    return redacted
+
+
 @api_router.get("/settings")
-def get_settings():
+def get_settings(caller: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
     try:
         if db.is_configured:
             s = db.get_settings()
             if s:
-                return {"success": True, "data": s}
+                return {"success": True, "data": _redact_settings_for_caller(s, caller)}
     except Exception as e:
         logger.warning(f"DB get_settings fallback: {e}")
-    return {"success": True, "data": FALLBACK_SETTINGS}
+    return {"success": True, "data": _redact_settings_for_caller(FALLBACK_SETTINGS, caller)}
 
 
 @api_router.put("/settings")
-def update_settings(req: SettingsUpdateRequest):
+def update_settings(req: SettingsUpdateRequest, admin: Dict[str, Any] = Depends(require_admin_section("customize"))):
     updates = req.model_dump(exclude_unset=True)
     try:
         if db.is_configured:
             updated = db.update_settings(updates)
+            db.write_audit_log(admin["id"], "UPDATE_THRESHOLD_SETTINGS", "system_thresholds", "1", updates)
             return {"success": True, "message": "Settings updated in Neon DB", "data": updated}
     except Exception as e:
         logger.warning(f"DB update_settings fallback: {e}")
     FALLBACK_SETTINGS.update(updates)
     return {"success": True, "message": "Settings updated", "data": FALLBACK_SETTINGS}
+
+
+# --- Security Watchdog, Client Crash Monitor, 48h Breach Box & Cron Endpoints ---
+@api_router.post("/security/client-error")
+def report_client_watchdog_event(req: ClientErrorReportRequest, request: Request):
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"client-watchdog:{ip}", max_hits=25, window_seconds=60, block_seconds=300)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Client telemetry rate limit exceeded.")
+
+    kind = str(req.kind or "error").strip().lower()
+    if kind not in ("error", "rejection", "lcp"):
+        kind = "error"
+    path = (str(req.path or "/").split("?", 1)[0])[:160] or "/"
+
+    # Suppress background-tab or phone-lock slow-page false positives
+    if req.isHidden:
+        return {"success": True, "ignored": "hidden_tab"}
+    if kind == "lcp":
+        lcp_ms = float(req.lcpMs or 0)
+        if lcp_ms <= 0 or lcp_ms > 60_000:
+            return {"success": True, "ignored": "unrealistic_lcp_duration"}
+        if lcp_ms < 4500:
+            return {"success": True, "ignored": "within_budget"}
+
+    source = f"client.{kind}"
+    msg_clean = str(req.message or kind)[:220]
+    severity = "warn" if kind == "lcp" else "error"
+    res = record_operational_alert(
+        db,
+        source=source,
+        severity=severity,
+        title=f"Client {kind.upper()} on {path}",
+        summary_ar=f"رُصد بطء أو خطأ في صفحة ({path}): {msg_clean}",
+        details={"kind": kind, "path": path, "lcpMs": req.lcpMs, "message": msg_clean},
+        dedupe_key=f"client:{kind}:{path}",
+        dedupe_window_seconds=3600,
+        notify_admin=(kind != "lcp"),
+        dispatch_workflow=False,
+    )
+    return {"success": True, **res}
+
+
+@api_router.post("/security/breach-report", status_code=status.HTTP_201_CREATED)
+def submit_breach_report(
+    req: BreachReportRequest,
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+):
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database connection required.")
+    ip = _extract_client_ip(request)
+    gate = db.check_and_bump_rate_limit(f"breach-report:{ip}", max_hits=5, window_seconds=3600, block_seconds=3600)
+    if not gate["allowed"]:
+        raise HTTPException(status_code=429, detail="Too many breach reports submitted recently.")
+
+    desc = (req.description or "").strip()
+    if len(desc) < 10:
+        raise HTTPException(status_code=422, detail="Please provide a clear description (minimum 10 characters).")
+
+    report = db.create_breach_report(
+        reporter_email=req.reporterEmail.strip().lower(),
+        description=desc,
+        reporter_name=(req.reporterName or "").strip(),
+        category=(req.category or "suspected_leak").strip(),
+        affected_scope=(req.affectedScope or "").strip(),
+        reporter_user_id=current_user["id"] if current_user else None,
+    )
+    record_operational_alert(
+        db,
+        source="security.breachReport",
+        severity="critical",
+        title="48h Security Breach Report Received",
+        summary_ar=f"وصل بلاغ اشتباه تسريب بيانات من {req.reporterEmail.strip().lower()} ويتطلب مراجعة خلال 48 ساعة.",
+        details={"reportId": report["id"], "category": req.category},
+        dedupe_key=f"breach:{report['id']}",
+        dedupe_window_seconds=300,
+        notify_admin=True,
+        dispatch_workflow=True,
+    )
+    return {"success": True, "data": report}
+
+
+@api_router.api_route("/system/watchdog-status", methods=["GET", "POST"])
+def system_watchdog_status(authorization: Optional[str] = Header(default=None)):
+    _verify_cron_bearer(authorization)
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database is not configured.")
+    return db.get_watchdog_snapshot()
+
+
+@api_router.api_route("/system/cron-jobs", methods=["GET", "POST"])
+def system_run_cron_jobs(authorization: Optional[str] = Header(default=None)):
+    _verify_cron_bearer(authorization)
+    if not db.is_configured:
+        raise HTTPException(status_code=503, detail="Database is not configured.")
+    custom_cfg = (db.get_site_customizations(include_secrets=True) or {}).get("customConfig") or {}
+    wa_cfg = resolve_whatsapp_config(custom_cfg)
+    result = db.process_background_jobs(
+        lambda to, text: send_whatsapp_via_pro(to, text, cfg=wa_cfg),
+        limit=20,
+    )
+    return {"success": True, "summary": result}
+
+
+@api_router.api_route("/store", methods=["GET", "POST"])
+def system_store_cron_alias(
+    cron: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    if cron == "watchdog-status":
+        return system_watchdog_status(authorization=authorization)
+    if cron == "jobs":
+        return system_run_cron_jobs(authorization=authorization)
+    raise HTTPException(status_code=404, detail="Unknown cron action.")
 
 
 # --- Public First-Party Visitor Analytics & Site Configuration ---
@@ -1344,6 +1899,12 @@ def track_visitor(
 ):
     if not db.is_configured:
         return {"success": True, "data": {"tracked": False}}
+    consent = str(req.cookie_consent or req.cookie_consent_status or "").strip().lower()
+    if consent != "accepted":
+        # Allow follow-up dwell 'leave' beacons only when attached to an already-consented session
+        if consent or not req.session_id or not db.is_visitor_session_consented(req.session_id):
+            return {"success": True, "data": {"tracked": False, "reason": "consent_required"}}
+        consent = "accepted"
     try:
         payload = req.model_dump()
         evt = str(payload.get("event_type") or "pageview").lower()
@@ -1352,12 +1913,17 @@ def track_visitor(
         elif evt == "page_leave":
             evt = "leave"
         payload["event_type"] = evt
+        payload["cookie_consent"] = consent
         if not payload.get("referrer") and payload.get("referrer_url"):
             payload["referrer"] = payload["referrer_url"]
         if not payload.get("cookie_consent") and payload.get("cookie_consent_status"):
             payload["cookie_consent"] = payload["cookie_consent_status"]
         if not payload.get("action_meta") and payload.get("action_metadata"):
             payload["action_meta"] = payload["action_metadata"]
+        # Data minimization: keep only visitor cookie ID if passed, never store arbitrary browser cookies
+        if isinstance(payload.get("cookies"), dict):
+            vid_val = payload["cookies"].get("agripulse_vid")
+            payload["cookies"] = {"agripulse_vid": vid_val} if vid_val else {}
         if current_user and not payload.get("user_id"):
             payload["user_id"] = current_user["id"]
         res = db.track_visitor_event(
@@ -1368,27 +1934,27 @@ def track_visitor(
         return {"success": True, "data": res}
     except Exception as e:
         logger.warning(f"Visitor track error: {e}")
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": "Analytics event skipped."}
 
 
 @api_router.get("/public/config")
 def get_public_config():
     if not db.is_configured:
-        return {"success": True, "data": {"customizations": {}, "navItems": []}}
+        return {"success": True, "data": {"customizations": sanitize_customizations_for_public({}), "navItems": []}}
     try:
         return {
             "success": True,
             "data": {
-                "customizations": db.get_site_customizations(),
+                "customizations": db.get_site_customizations(include_secrets=False),
                 "navItems": db.get_ui_nav_items(),
             },
         }
     except Exception as e:
         logger.warning(f"Public config error: {e}")
-        return {"success": True, "data": {"customizations": {}, "navItems": []}}
+        return {"success": True, "data": {"customizations": sanitize_customizations_for_public({}), "navItems": []}}
 
 
-# --- Admin-Only Control Center Endpoints ---
+# --- Admin-Only Control Center Endpoints (RBAC Enforced per Section) ---
 @api_router.get("/admin/overview")
 def admin_overview(admin: Dict[str, Any] = Depends(require_admin)):
     return {
@@ -1396,26 +1962,49 @@ def admin_overview(admin: Dict[str, Any] = Depends(require_admin)):
         "data": {
             "analytics": db.admin_get_analytics_summary(),
             "esp32Devices": db.admin_get_esp32_devices(),
-            "customizations": db.get_site_customizations(),
+            "customizations": db.get_site_customizations(include_secrets=False),
             "navItems": db.get_ui_nav_items(),
         },
     }
 
 
 @api_router.get("/admin/visitors/{session_id}")
-def admin_visitor_timeline(session_id: str, admin: Dict[str, Any] = Depends(require_admin)):
+def admin_visitor_timeline(session_id: str, admin: Dict[str, Any] = Depends(require_admin_section("visitors"))):
     return {"success": True, "data": db.admin_get_session_timeline(session_id)}
 
 
+@api_router.get("/admin/visitors-paginated")
+def admin_visitors_paginated(
+    page: int = Query(1, ge=1),
+    limit: int = Query(50, ge=1, le=100),
+    search: str = Query(""),
+    source: str = Query("ALL"),
+    admin: Dict[str, Any] = Depends(require_admin_section("visitors")),
+):
+    return {"success": True, "data": db.admin_list_visitors_paginated(page=page, limit=limit, search=search, source=source)}
+
+
 @api_router.get("/admin/users")
-def admin_get_users(admin: Dict[str, Any] = Depends(require_admin)):
+def admin_get_users(admin: Dict[str, Any] = Depends(require_admin_section("users"))):
     return {"success": True, "data": db.admin_list_users()}
 
 
+@api_router.get("/admin/users-paginated")
+def admin_get_users_paginated(
+    page: int = Query(1, ge=1),
+    limit: int = Query(50, ge=1, le=100),
+    search: str = Query(""),
+    role: str = Query("ALL"),
+    admin: Dict[str, Any] = Depends(require_admin_section("users")),
+):
+    return {"success": True, "data": db.admin_list_users_paginated(page=page, limit=limit, search=search, role=role)}
+
+
 @api_router.post("/admin/users", status_code=status.HTTP_201_CREATED)
-def admin_create_user(req: AdminCreateUserRequest, request: Request, admin: Dict[str, Any] = Depends(require_admin)):
-    if len((req.password or "").strip()) < 6:
-        raise HTTPException(status_code=422, detail="Password must be at least 6 characters.")
+def admin_create_user(req: AdminCreateUserRequest, request: Request, admin: Dict[str, Any] = Depends(require_full_admin)):
+    pw_error = validate_password_strength(req.password)
+    if pw_error:
+        raise HTTPException(status_code=422, detail=pw_error)
     try:
         user = db.register_user(
             name=req.fullName,
@@ -1436,24 +2025,32 @@ def admin_create_user(req: AdminCreateUserRequest, request: Request, admin: Dict
 
 
 @api_router.put("/admin/users/{user_id}")
-def admin_edit_user(user_id: str, req: AdminUpdateUserRequest, admin: Dict[str, Any] = Depends(require_admin)):
-    updated = db.admin_update_user(user_id, req.model_dump(exclude_unset=True), admin_id=admin["id"])
+def admin_edit_user(user_id: str, req: AdminUpdateUserRequest, admin: Dict[str, Any] = Depends(require_full_admin)):
+    payload = req.model_dump(exclude_unset=True)
+    if payload.get("newPassword"):
+        pw_error = validate_password_strength(str(payload["newPassword"]))
+        if pw_error:
+            raise HTTPException(status_code=422, detail=pw_error)
+    try:
+        updated = db.admin_update_user(user_id, payload, admin_id=admin["id"])
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     if not updated:
         raise HTTPException(status_code=404, detail="User not found.")
     return {"success": True, "data": updated}
 
 
 @api_router.delete("/admin/users/{user_id}")
-def admin_remove_user(user_id: str, admin: Dict[str, Any] = Depends(require_admin)):
+def admin_remove_user(user_id: str, admin: Dict[str, Any] = Depends(require_full_admin)):
     if user_id == admin["id"]:
         raise HTTPException(status_code=400, detail="Cannot delete your own active admin account.")
     if not db.admin_delete_user(user_id, admin_id=admin["id"]):
-        raise HTTPException(status_code=404, detail="User not found.")
+        raise HTTPException(status_code=403, detail="User not found or protected primary owner.")
     return {"success": True, "message": "User deleted."}
 
 
 @api_router.get("/admin/billing")
-def admin_get_billing(admin: Dict[str, Any] = Depends(require_admin)):
+def admin_get_billing(admin: Dict[str, Any] = Depends(require_admin_section("billing"))):
     return {
         "success": True,
         "data": {
@@ -1464,36 +2061,137 @@ def admin_get_billing(admin: Dict[str, Any] = Depends(require_admin)):
 
 
 @api_router.post("/admin/billing", status_code=status.HTTP_201_CREATED)
-def admin_add_payment(req: AdminBillingRequest, admin: Dict[str, Any] = Depends(require_admin)):
+def admin_add_payment(req: AdminBillingRequest, admin: Dict[str, Any] = Depends(require_admin_section("billing"))):
     tx = db.admin_record_payment(req.model_dump(), admin_id=admin["id"])
     return {"success": True, "data": tx}
 
 
 @api_router.get("/admin/customizations")
-def admin_get_customizations(admin: Dict[str, Any] = Depends(require_admin)):
+def admin_get_customizations(admin: Dict[str, Any] = Depends(require_admin_section("customize"))):
     return {
         "success": True,
         "data": {
-            "customizations": db.get_site_customizations(),
+            "customizations": db.get_site_customizations(include_secrets=False),
             "navItems": db.get_ui_nav_items(),
         },
     }
 
 
 @api_router.put("/admin/customizations")
-def admin_put_customizations(req: AdminCustomizationsRequest, admin: Dict[str, Any] = Depends(require_admin)):
-    updated = db.update_site_customizations(req.model_dump(exclude_unset=True), admin_id=admin["id"])
-    return {"success": True, "data": updated}
+def admin_put_customizations(req: AdminCustomizationsRequest, admin: Dict[str, Any] = Depends(require_admin_section("customize"))):
+    payload = req.model_dump(exclude_unset=True)
+    # Preserve existing stored WhatsApp credentials inside customConfig if redacted/omitted
+    if isinstance(payload.get("customConfig"), dict):
+        cur_full = db.get_site_customizations(include_secrets=True).get("customConfig") or {}
+        if isinstance(cur_full.get("whatsappConfig"), dict) and "whatsappConfig" not in payload["customConfig"]:
+            payload["customConfig"]["whatsappConfig"] = cur_full["whatsappConfig"]
+    updated = db.update_site_customizations(payload, admin_id=admin["id"])
+    return {"success": True, "data": sanitize_customizations_for_public(updated)}
 
 
 @api_router.put("/admin/nav-items/{item_id}")
-def admin_put_nav_item(item_id: str, req: AdminNavItemRequest, admin: Dict[str, Any] = Depends(require_admin)):
+def admin_put_nav_item(item_id: str, req: AdminNavItemRequest, admin: Dict[str, Any] = Depends(require_admin_section("customize"))):
     updated = db.update_ui_nav_item(item_id, req.model_dump(exclude_unset=True), admin_id=admin["id"])
     return {"success": True, "data": updated}
 
 
+@api_router.get("/admin/security/overview")
+def admin_security_overview(admin: Dict[str, Any] = Depends(require_admin_section("security"))):
+    return {
+        "success": True,
+        "data": {
+            "alerts": db.list_system_alerts(limit=50),
+            "breachReports": db.list_breach_reports(limit=50),
+            "auditLogs": db.admin_get_audit_logs(limit=100),
+            "totpEnabled": bool(admin.get("totpEnabled")),
+        },
+    }
+
+
+@api_router.patch("/admin/security/alerts/{alert_id}/resolve")
+def admin_resolve_security_alert(alert_id: str, admin: Dict[str, Any] = Depends(require_admin_section("security"))):
+    if not db.resolve_system_alert(alert_id, admin_id=admin["id"]):
+        raise HTTPException(status_code=404, detail="System alert not found.")
+    return {"success": True, "message": "System alert resolved."}
+
+
+@api_router.patch("/admin/security/breaches/{report_id}")
+def admin_update_breach_status(
+    report_id: str,
+    req: BreachReportUpdateRequest,
+    admin: Dict[str, Any] = Depends(require_admin_section("security")),
+):
+    try:
+        ok = db.update_breach_report_status(report_id, req.status, admin_notes=req.adminNotes or "", admin_id=admin["id"])
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if not ok:
+        raise HTTPException(status_code=404, detail="Breach report not found.")
+    return {"success": True, "message": "Breach report updated."}
+
+
+@api_router.get("/admin/whatsapp/overview")
+def admin_whatsapp_overview(admin: Dict[str, Any] = Depends(require_admin_section("whatsapp"))):
+    custom_cfg = (db.get_site_customizations(include_secrets=True) or {}).get("customConfig") or {}
+    wa_cfg = resolve_whatsapp_config(custom_cfg)
+    return {
+        "success": True,
+        "data": {
+            "config": {
+                "enabled": wa_cfg["enabled"],
+                "configured": wa_cfg["configured"],
+                "url": wa_cfg["baseUrl"],
+                "email": wa_cfg["email"],
+                "hasPassword": bool(wa_cfg["password"]),
+                "adminPhone": wa_cfg["recipient"],
+                "autoAlertCritical": wa_cfg["autoAlertCritical"],
+                "autoAlertSecurity": wa_cfg["autoAlertSecurity"],
+            },
+            "logs": db.list_whatsapp_notifications(limit=50),
+        },
+    }
+
+
+@api_router.put("/admin/whatsapp/config")
+def admin_save_whatsapp_config(req: WhatsAppConfigUpdateRequest, admin: Dict[str, Any] = Depends(require_admin_section("whatsapp"))):
+    cur_full = db.get_site_customizations(include_secrets=True) or {}
+    custom_cfg = dict(cur_full.get("customConfig") or {})
+    wa = dict(custom_cfg.get("whatsappConfig") or {})
+    patch = req.model_dump(exclude_unset=True)
+    for k, v in patch.items():
+        if k == "password" and (v is None or str(v).strip() == ""):
+            continue
+        wa[k] = v
+    custom_cfg["whatsappConfig"] = wa
+    db.update_site_customizations({"customConfig": custom_cfg}, admin_id=admin["id"])
+    return {"success": True, "message": "WhatsApp Pro alert configuration saved."}
+
+
+@api_router.post("/admin/whatsapp/test")
+def admin_test_whatsapp_alert(req: WhatsAppTestRequest, admin: Dict[str, Any] = Depends(require_admin_section("whatsapp"))):
+    custom_cfg = (db.get_site_customizations(include_secrets=True) or {}).get("customConfig") or {}
+    wa_cfg = resolve_whatsapp_config(custom_cfg)
+    to_num = req.to or wa_cfg["recipient"]
+    msg = req.message or format_plain_arabic_alert(
+        "watchdog.test",
+        "info",
+        title="رسالة تجربة من لوحة إدارة AgriPulse",
+        summary_ar="تم ربط نظام المراقبة والأمان بنجاح وإرسال رسالة الاختبار هذه.",
+    )
+    res = send_whatsapp_via_pro(to_num, msg, cfg=wa_cfg)
+    db.log_whatsapp_notification(
+        recipient=to_num or "",
+        category="watchdog.test",
+        message_preview=msg[:300],
+        dedupe_key=f"test:{int(time.time())}",
+        status="sent" if res.get("sent") else "failed",
+        error_message=res.get("reason", ""),
+    )
+    return {"success": bool(res.get("sent")), "result": res}
+
+
 @api_router.get("/admin/hardware")
-def admin_get_hardware(admin: Dict[str, Any] = Depends(require_admin)):
+def admin_get_hardware(admin: Dict[str, Any] = Depends(require_admin_section("hardware"))):
     return {
         "success": True,
         "data": {
@@ -1504,12 +2202,12 @@ def admin_get_hardware(admin: Dict[str, Any] = Depends(require_admin)):
 
 
 @api_router.get("/admin/audit-logs")
-def admin_get_logs(admin: Dict[str, Any] = Depends(require_admin)):
+def admin_get_logs(admin: Dict[str, Any] = Depends(require_admin_section("security"))):
     return {"success": True, "data": db.admin_get_audit_logs(limit=150)}
 
 
 @api_router.post("/admin/purge")
-def admin_purge(req: AdminPurgeRequest, admin: Dict[str, Any] = Depends(require_admin)):
+def admin_purge(req: AdminPurgeRequest, admin: Dict[str, Any] = Depends(require_full_admin)):
     if req.scope in ("telemetry", "all_operational"):
         engine_registry.engines.clear()
         rul_registry.models.clear()

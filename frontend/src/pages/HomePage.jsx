@@ -12,6 +12,7 @@ import PumpSchematic from '../components/digital-twin/PumpSchematic';
 import { alertService, dashboardService, pumpService } from '../services/api';
 import { useLiveTelemetry } from '../hooks/useLiveTelemetry';
 import { useTranslation } from 'react-i18next';
+import { CardGridSkeleton } from '../components/Skeletons';
 
 const HomePage = () => {
     const navigate = useNavigate();
@@ -222,6 +223,9 @@ const HomePage = () => {
             )}
 
             {/* Fleet Operational State + Monitored Assets */}
+            {loading && pumps.length === 0 ? (
+                <CardGridSkeleton count={4} />
+            ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <div className="lg:col-span-8 agri-card flex flex-col justify-between">
                     <div>
@@ -389,6 +393,7 @@ const HomePage = () => {
                     </div>
                 </div>
             </div>
+            )}
 
             {/* CAD Digital Twin Schematic (only rendered when an actual pump exists) */}
             {activePump && (

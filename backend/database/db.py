@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,6 +22,13 @@ import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
 
+from backend.security import (
+    OWNER_EMAIL,
+    is_full_admin,
+    normalize_permissions,
+    sanitize_customizations_for_public,
+)
+
 logger = logging.getLogger("agripulse.db")
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -28,6 +36,8 @@ ROOT_DIR = BASE_DIR.parents[1]
 load_dotenv(ROOT_DIR / ".env", override=False)
 SCHEMA_PATH = BASE_DIR / "schema.sql"
 SEED_PATH = BASE_DIR / "seed_data.sql"
+
+_INMEMORY_RATE_LIMITS: Dict[str, Dict[str, Any]] = {}
 
 
 def get_database_url() -> Optional[str]:
@@ -56,7 +66,13 @@ def verify_password(plain_password: str, stored_hash: str) -> bool:
             return hmac.compare_digest(dk.hex(), hex_hash)
         except Exception:
             return False
-    return hmac.compare_digest(plain_password, stored_hash)
+    if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        try:
+            import bcrypt
+            return bcrypt.checkpw(plain_password.encode("utf-8"), stored_hash.encode("utf-8"))
+        except Exception:
+            return False
+    return False
 
 
 def classify_referrer(referrer_raw: Optional[str], utm_source: Optional[str] = None) -> str:
@@ -169,7 +185,7 @@ class NeonDatabase:
         return self.sync_initial_operational_data()
 
     def ensure_schema_bootstrapped(self) -> None:
-        """Idempotent fast startup check ensuring new tables exist on fresh Neon DBs."""
+        """Idempotent startup check ensuring both core and security/watchdog schemas exist."""
         if not self.is_configured:
             return
         try:
@@ -179,15 +195,55 @@ class NeonDatabase:
                     SELECT
                         to_regclass('public.visitor_sessions') IS NOT NULL AS has_visitors,
                         to_regclass('public.site_customizations') IS NOT NULL AS has_custom,
-                        to_regclass('public.esp32_devices') IS NOT NULL AS has_esp32;
+                        to_regclass('public.esp32_devices') IS NOT NULL AS has_esp32,
+                        to_regclass('public.system_alerts') IS NOT NULL AS has_sys_alerts,
+                        to_regclass('public.data_breach_reports') IS NOT NULL AS has_breaches,
+                        to_regclass('public.security_rate_limits') IS NOT NULL AS has_rate_limits;
                     """
                 )
                 row = cur.fetchone()
             if not (row and row["has_visitors"] and row["has_custom"] and row["has_esp32"]):
                 logger.info("Bootstrapping Neon PostgreSQL schema & clean defaults...")
                 self.init_schema_and_seed()
+            # Always apply idempotent Section 19 security & watchdog migrations
+            self.ensure_security_tables()
         except Exception as e:
             logger.warning(f"Auto-bootstrap check failed: {e}")
+
+    def ensure_security_tables(self) -> None:
+        """Idempotent self-healing creation of security, 2FA, DSAR, and watchdog tables."""
+        if not self.is_configured:
+            return
+        sql_text = SCHEMA_PATH.read_text(encoding="utf-8")
+        marker = "-- 19. PRODUCTION SECURITY"
+        idx = sql_text.find(marker)
+        if idx < 0:
+            return
+        ddl = sql_text[idx:]
+        stmts = [
+            s.strip()
+            for s in ddl.split(";")
+            if s.strip() and not all(ln.strip().startswith("--") or not ln.strip() for ln in s.splitlines())
+        ]
+        with self.connect() as conn:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                for stmt in stmts:
+                    cur.execute(stmt + ";")
+
+    def is_visitor_session_consented(self, session_id: str) -> bool:
+        if not self.is_configured or not session_id:
+            return False
+        try:
+            with self.connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT cookie_consent FROM visitor_sessions WHERE id::text = %s LIMIT 1;",
+                    (str(session_id),),
+                )
+                row = cur.fetchone()
+            return bool(row and str(row.get("cookie_consent") or "").lower() == "accepted")
+        except Exception:
+            return False
 
     def sync_initial_operational_data(self) -> Dict[str, Any]:
         """Syncs only engineering RAG FMEA manuals — injects ZERO fake telemetry or fake pumps."""
@@ -233,9 +289,13 @@ class NeonDatabase:
     # ------------------------------------------------------------------
     def _format_user_row(self, r: Dict[str, Any]) -> Dict[str, Any]:
         role_name = r.get("role_name") or "RELIABILITY_ENGINEER"
-        perms = r.get("permissions_json") or {}
+        perms = normalize_permissions(r.get("permissions_json") or {})
         if role_name in ("SUPER_ADMIN", "OPERATIONS_ADMIN", "ADMIN"):
-            perms = {**perms, "canAccessAdmin": True}
+            perms = {
+                **perms,
+                "canAccessAdmin": True,
+                "adminSections": ["overview", "visitors", "users", "billing", "security", "whatsapp", "customize", "legal", "hardware"],
+            }
         return {
             "id": str(r["id"]),
             "email": r["email"],
@@ -245,6 +305,16 @@ class NeonDatabase:
             "roleId": r.get("role_id"),
             "isActive": bool(r.get("is_active", True)),
             "isVerified": bool(r.get("is_verified", True)),
+            "isOwner": r["email"].strip().lower() == OWNER_EMAIL,
+            "tokenVersion": int(r.get("token_version") or 1),
+            "totpEnabled": bool(r.get("two_factor_enabled", False)),
+            "authProvider": r.get("auth_provider") or "local",
+            "avatarUrl": r.get("avatar_url") or "",
+            "phone": r.get("phone_number") or "",
+            "consentAnalytics": bool(r.get("consent_analytics", False)),
+            "consentMarketing": bool(r.get("consent_marketing", False)),
+            "consentAiTraining": bool(r.get("consent_ai_training", False)),
+            "birthConfirmed": bool(r.get("birth_confirmed", True)),
             "planTier": r.get("plan_tier") or "FREE",
             "billingStatus": r.get("billing_status") or "ACTIVE",
             "monthlyPriceUsd": float(r.get("monthly_price_usd") or 0.0),
@@ -262,7 +332,7 @@ class NeonDatabase:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT u.*, r.name AS role_name, up.assigned_sector_id
+                SELECT u.*, r.name AS role_name, up.assigned_sector_id, up.phone_number
                 FROM users u
                 LEFT JOIN roles r ON r.id = u.role_id
                 LEFT JOIN user_profiles up ON up.user_id = u.id
@@ -285,13 +355,13 @@ class NeonDatabase:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT u.*, r.name AS role_name, up.assigned_sector_id
+                SELECT u.*, r.name AS role_name, up.assigned_sector_id, up.phone_number
                 FROM users u
                 LEFT JOIN roles r ON r.id = u.role_id
                 LEFT JOIN user_profiles up ON up.user_id = u.id
-                WHERE u.id = %s;
+                WHERE u.id::text = %s;
                 """,
-                (user_id,),
+                (str(user_id),),
             )
             row = cur.fetchone()
         return self._format_user_row(row) if row else None
@@ -381,6 +451,26 @@ class NeonDatabase:
                     "UPDATE users SET full_name = %s, updated_at = NOW() WHERE id = %s;",
                     ((updates.get("displayName") or updates.get("name"))[:150], user_id),
                 )
+            if "phone" in updates and updates["phone"] is not None:
+                cur.execute(
+                    """
+                    INSERT INTO user_profiles (user_id, phone_number)
+                    VALUES (%s, %s)
+                    ON CONFLICT (user_id) DO UPDATE SET phone_number = EXCLUDED.phone_number, updated_at = NOW();
+                    """,
+                    (user_id, str(updates["phone"])[:30]),
+                )
+            if "consentAnalytics" in updates:
+                cur.execute("UPDATE users SET consent_analytics = %s, updated_at = NOW() WHERE id = %s;", (bool(updates["consentAnalytics"]), user_id))
+            if "consentMarketing" in updates:
+                cur.execute("UPDATE users SET consent_marketing = %s, updated_at = NOW() WHERE id = %s;", (bool(updates["consentMarketing"]), user_id))
+            if "consentAiTraining" in updates:
+                cur.execute("UPDATE users SET consent_ai_training = %s, updated_at = NOW() WHERE id = %s;", (bool(updates["consentAiTraining"]), user_id))
+            if "birthConfirmed" in updates:
+                cur.execute(
+                    "UPDATE users SET birth_confirmed = %s, age_confirmed_at = CASE WHEN %s THEN COALESCE(age_confirmed_at, NOW()) ELSE NULL END, updated_at = NOW() WHERE id = %s;",
+                    (bool(updates["birthConfirmed"]), bool(updates["birthConfirmed"]), user_id),
+                )
             if isinstance(updates.get("settings"), dict):
                 cur.execute(
                     "UPDATE users SET user_settings_json = COALESCE(user_settings_json, '{}'::jsonb) || %s::jsonb, updated_at = NOW() WHERE id = %s;",
@@ -388,6 +478,264 @@ class NeonDatabase:
                 )
             conn.commit()
         return self.get_user_by_id(user_id)
+
+    def authenticate_or_create_google_user(
+        self,
+        google_sub: str,
+        email: str,
+        full_name: str,
+        avatar_url: str = "",
+    ) -> Dict[str, Any]:
+        """Authenticates or provisions a Google OAuth user in Neon PostgreSQL."""
+        clean_email = (email or "").strip().lower()
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.*, r.name AS role_name
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.role_id
+                WHERE u.google_sub = %s OR LOWER(u.email) = %s
+                LIMIT 1;
+                """,
+                (google_sub, clean_email),
+            )
+            existing = cur.fetchone()
+            if existing:
+                if not existing.get("is_active", True):
+                    raise PermissionError("Account is suspended by administrator.")
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET google_sub = COALESCE(google_sub, %s),
+                        avatar_url = CASE WHEN COALESCE(%s, '') <> '' THEN %s ELSE avatar_url END,
+                        is_verified = TRUE,
+                        auth_provider = CASE WHEN auth_provider = 'local' THEN 'local+google' ELSE 'google' END,
+                        last_login_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = %s;
+                    """,
+                    (google_sub, avatar_url, avatar_url[:500], existing["id"]),
+                )
+                conn.commit()
+                return self.get_user_by_id(str(existing["id"]))  # type: ignore
+
+            cur.execute("SELECT id FROM roles WHERE name = 'RELIABILITY_ENGINEER' LIMIT 1;")
+            role_row = cur.fetchone()
+            role_id = role_row["id"] if role_row else 3
+            uid = str(uuid4())
+            # Unusable random hash for OAuth-created accounts until password explicitly set
+            unusable_hash = hash_password(secrets.token_urlsafe(32))
+            perms_json = json.dumps({
+                "canControlPumps": True,
+                "canExportData": True,
+                "canUseRAG": True,
+                "canUseVision": True,
+                "canEditThresholds": False,
+                "canAccessAdmin": False,
+                "adminSections": [],
+                "maxPumps": 20,
+            })
+            cur.execute(
+                """
+                INSERT INTO users (
+                    id, email, password_hash, full_name, role_id, is_active, is_verified,
+                    google_sub, auth_provider, avatar_url, permissions_json, plan_tier, billing_status, last_login_at
+                ) VALUES (%s, %s, %s, %s, %s, TRUE, TRUE, %s, 'google', %s, %s::jsonb, 'FREE', 'ACTIVE', NOW());
+                """,
+                (uid, clean_email, unusable_hash, full_name[:150], role_id, google_sub, avatar_url[:500], perms_json),
+            )
+            cur.execute(
+                """
+                INSERT INTO user_profiles (user_id, job_title, assigned_sector_id)
+                VALUES (%s, 'Reliability Engineer', 'sector-delta-7')
+                ON CONFLICT (user_id) DO NOTHING;
+                """,
+                (uid,),
+            )
+            cur.execute(
+                "INSERT INTO user_notification_preferences (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING;",
+                (uid,),
+            )
+            conn.commit()
+        return self.get_user_by_id(uid)  # type: ignore
+
+    def increment_token_version(self, user_id: str) -> int:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE id = %s RETURNING token_version;",
+                (user_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        return int(row["token_version"]) if row else 1
+
+    def get_user_totp_row(self, user_id: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, email, full_name, two_factor_enabled, two_factor_secret, two_factor_pending_secret FROM users WHERE id::text = %s;",
+                (str(user_id),),
+            )
+            return cur.fetchone()
+
+    def set_totp_pending_secret(self, user_id: str, secret: str) -> None:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET two_factor_pending_secret = %s, updated_at = NOW() WHERE id = %s;",
+                (secret, user_id),
+            )
+            conn.commit()
+
+    def confirm_user_totp(self, user_id: str, secret: str) -> None:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET two_factor_enabled = TRUE,
+                    two_factor_secret = %s,
+                    two_factor_pending_secret = NULL,
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (secret, user_id),
+            )
+            conn.commit()
+
+    def disable_user_totp(self, user_id: str) -> None:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET two_factor_enabled = FALSE,
+                    two_factor_secret = NULL,
+                    two_factor_pending_secret = NULL,
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (user_id,),
+            )
+            conn.commit()
+
+    def create_password_reset_token(self, email: str, ttl_minutes: int = 20) -> Optional[Dict[str, str]]:
+        clean_email = (email or "").strip().lower()
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id, email, is_active FROM users WHERE LOWER(email) = %s;", (clean_email,))
+            u = cur.fetchone()
+            if not u or not u.get("is_active", True):
+                return None
+            raw_token = secrets.token_urlsafe(32)
+            tok_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+            expires_at = datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes)
+            cur.execute(
+                "INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES (%s, %s, %s);",
+                (u["id"], tok_hash, expires_at),
+            )
+            conn.commit()
+        return {"userId": str(u["id"]), "email": u["email"], "rawToken": raw_token, "expiresAt": expires_at.isoformat()}
+
+    def consume_password_reset_token(self, raw_token: str, new_password: str) -> Optional[str]:
+        tok_hash = hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+        pw_hash = hash_password(new_password)
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, user_id, expires_at, used_at
+                FROM password_reset_tokens
+                WHERE token_hash = %s
+                LIMIT 1;
+                """,
+                (tok_hash,),
+            )
+            row = cur.fetchone()
+            if not row or row.get("used_at") is not None:
+                return None
+            if row["expires_at"] < datetime.now(timezone.utc):
+                return None
+            cur.execute("UPDATE password_reset_tokens SET used_at = NOW() WHERE id = %s;", (row["id"],))
+            cur.execute(
+                """
+                UPDATE users
+                SET password_hash = %s,
+                    token_version = COALESCE(token_version, 1) + 1,
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (pw_hash, row["user_id"]),
+            )
+            conn.commit()
+            return str(row["user_id"])
+
+    def check_and_bump_rate_limit(
+        self,
+        rate_key: str,
+        max_hits: int = 10,
+        window_seconds: int = 900,
+        block_seconds: int = 900,
+    ) -> Dict[str, Any]:
+        """DB-backed rate limiter with automatic in-memory fallback."""
+        now = datetime.now(timezone.utc)
+        if not self.is_configured:
+            entry = _INMEMORY_RATE_LIMITS.get(rate_key)
+            if entry and entry.get("blocked_until") and entry["blocked_until"] > now:
+                return {"allowed": False, "remaining": 0}
+            if not entry or (now - entry["window_start"]).total_seconds() > window_seconds:
+                _INMEMORY_RATE_LIMITS[rate_key] = {"hits": 1, "window_start": now, "blocked_until": None}
+                return {"allowed": True, "remaining": max(0, max_hits - 1)}
+            entry["hits"] += 1
+            if entry["hits"] > max_hits:
+                entry["blocked_until"] = now + timedelta(seconds=block_seconds)
+                return {"allowed": False, "remaining": 0}
+            return {"allowed": True, "remaining": max(0, max_hits - entry["hits"])}
+
+        try:
+            with self.connect() as conn, conn.cursor() as cur:
+                cur.execute("SELECT * FROM security_rate_limits WHERE rate_key = %s;", (rate_key[:180],))
+                row = cur.fetchone()
+                if row and row.get("blocked_until") and row["blocked_until"] > now:
+                    return {"allowed": False, "remaining": 0, "blockedUntil": row["blocked_until"].isoformat()}
+
+                reset_window = (
+                    row is None
+                    or (now - row["window_started_at"]).total_seconds() > window_seconds
+                )
+                if reset_window:
+                    cur.execute(
+                        """
+                        INSERT INTO security_rate_limits (rate_key, hit_count, window_started_at, blocked_until, updated_at)
+                        VALUES (%s, 1, NOW(), NULL, NOW())
+                        ON CONFLICT (rate_key) DO UPDATE SET
+                            hit_count = 1,
+                            window_started_at = NOW(),
+                            blocked_until = NULL,
+                            updated_at = NOW();
+                        """,
+                        (rate_key[:180],),
+                    )
+                    conn.commit()
+                    return {"allowed": True, "remaining": max(0, max_hits - 1)}
+
+                next_hits = int(row["hit_count"] or 0) + 1
+                if next_hits > max_hits:
+                    blocked_until = now + timedelta(seconds=block_seconds)
+                    cur.execute(
+                        """
+                        UPDATE security_rate_limits
+                        SET hit_count = %s, blocked_until = %s, updated_at = NOW()
+                        WHERE rate_key = %s;
+                        """,
+                        (next_hits, blocked_until, rate_key[:180]),
+                    )
+                    conn.commit()
+                    return {"allowed": False, "remaining": 0, "blockedUntil": blocked_until.isoformat()}
+
+                cur.execute(
+                    "UPDATE security_rate_limits SET hit_count = %s, updated_at = NOW() WHERE rate_key = %s;",
+                    (next_hits, rate_key[:180]),
+                )
+                conn.commit()
+                return {"allowed": True, "remaining": max(0, max_hits - next_hits)}
+        except Exception as exc:
+            logger.debug(f"Rate limit DB check fallback: {exc}")
+            return {"allowed": True, "remaining": max_hits}
 
     # ------------------------------------------------------------------
     # Fleet, Telemetry & Physical Rig Persistence (NO FAKE DEFAULTS)
@@ -1176,12 +1524,12 @@ class NeonDatabase:
     # ------------------------------------------------------------------
     # Admin Dashboard Endpoints Data Layer
     # ------------------------------------------------------------------
-    def get_site_customizations(self) -> Dict[str, Any]:
+    def get_site_customizations(self, include_secrets: bool = False) -> Dict[str, Any]:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT * FROM site_customizations WHERE id = 1;")
             r = cur.fetchone()
         if not r:
-            return {
+            base = {
                 "siteTitle": "AgriPulse",
                 "siteTagline": "Living Intelligence for Smart Irrigation",
                 "primaryColor": "#173F35",
@@ -1202,8 +1550,10 @@ class NeonDatabase:
                 "defaultLanguage": "en",
                 "supportEmail": "admin@agripulse.ai",
                 "footerText": "AgriPulse Cyber-Physical Platform — Live Telemetry",
+                "customConfig": {},
             }
-        return {
+            return base if include_secrets else sanitize_customizations_for_public(base)
+        base = {
             "siteTitle": r["site_title"],
             "siteTagline": r["site_tagline"],
             "primaryColor": r["primary_color"],
@@ -1226,6 +1576,7 @@ class NeonDatabase:
             "footerText": r["footer_text"] or "",
             "customConfig": r.get("custom_config_json") or {},
         }
+        return base if include_secrets else sanitize_customizations_for_public(base)
 
     def update_site_customizations(self, updates: Dict[str, Any], admin_id: Optional[str] = None) -> Dict[str, Any]:
         col_map = {
@@ -1504,7 +1855,7 @@ class NeonDatabase:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT u.*, r.name AS role_name, up.assigned_sector_id
+                SELECT u.*, r.name AS role_name, up.assigned_sector_id, up.phone_number
                 FROM users u
                 LEFT JOIN roles r ON r.id = u.role_id
                 LEFT JOIN user_profiles up ON up.user_id = u.id
@@ -1514,24 +1865,155 @@ class NeonDatabase:
             rows = cur.fetchall()
         return [self._format_user_row(r) for r in rows]
 
+    def admin_list_users_paginated(self, page: int = 1, limit: int = 50, search: str = "", role: str = "ALL") -> Dict[str, Any]:
+        clean_page = max(1, int(page))
+        clean_limit = max(1, min(100, int(limit)))
+        offset = (clean_page - 1) * clean_limit
+        q = f"%{search.strip().lower()}%" if search.strip() else None
+        role_filter = None if not role or role == "ALL" else role.strip().upper()
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.role_id
+                WHERE (%s::text IS NULL OR LOWER(u.email) LIKE %s OR LOWER(u.full_name) LIKE %s)
+                  AND (%s::text IS NULL OR r.name = %s);
+                """,
+                (q, q, q, role_filter, role_filter),
+            )
+            total = int((cur.fetchone() or {}).get("cnt") or 0)
+            cur.execute(
+                """
+                SELECT u.*, r.name AS role_name, up.assigned_sector_id, up.phone_number
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.role_id
+                LEFT JOIN user_profiles up ON up.user_id = u.id
+                WHERE (%s::text IS NULL OR LOWER(u.email) LIKE %s OR LOWER(u.full_name) LIKE %s)
+                  AND (%s::text IS NULL OR r.name = %s)
+                ORDER BY u.created_at DESC
+                LIMIT %s OFFSET %s;
+                """,
+                (q, q, q, role_filter, role_filter, clean_limit, offset),
+            )
+            rows = cur.fetchall()
+        return {
+            "items": [self._format_user_row(r) for r in rows],
+            "total": total,
+            "page": clean_page,
+            "limit": clean_limit,
+            "totalPages": max(1, (total + clean_limit - 1) // clean_limit),
+        }
+
+    def admin_list_visitors_paginated(self, page: int = 1, limit: int = 50, search: str = "", source: str = "ALL") -> Dict[str, Any]:
+        clean_page = max(1, int(page))
+        clean_limit = max(1, min(100, int(limit)))
+        offset = (clean_page - 1) * clean_limit
+        q = f"%{search.strip().lower()}%" if search.strip() else None
+        src_filter = None if not source or source == "ALL" else source.strip()
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM visitor_sessions vs
+                LEFT JOIN users u ON u.id = vs.user_id
+                WHERE (%s::text IS NULL OR LOWER(vs.visitor_cookie_id) LIKE %s OR LOWER(COALESCE(u.email,'')) LIKE %s OR LOWER(COALESCE(vs.entry_path,'')) LIKE %s OR LOWER(COALESCE(vs.ip_address,'')) LIKE %s)
+                  AND (%s::text IS NULL OR vs.referrer_source = %s);
+                """,
+                (q, q, q, q, q, src_filter, src_filter),
+            )
+            total = int((cur.fetchone() or {}).get("cnt") or 0)
+            cur.execute(
+                """
+                SELECT vs.*, u.email AS user_email, u.full_name AS user_name
+                FROM visitor_sessions vs
+                LEFT JOIN users u ON u.id = vs.user_id
+                WHERE (%s::text IS NULL OR LOWER(vs.visitor_cookie_id) LIKE %s OR LOWER(COALESCE(u.email,'')) LIKE %s OR LOWER(COALESCE(vs.entry_path,'')) LIKE %s OR LOWER(COALESCE(vs.ip_address,'')) LIKE %s)
+                  AND (%s::text IS NULL OR vs.referrer_source = %s)
+                ORDER BY vs.last_seen_at DESC
+                LIMIT %s OFFSET %s;
+                """,
+                (q, q, q, q, q, src_filter, src_filter, clean_limit, offset),
+            )
+            sessions = cur.fetchall()
+        return {
+            "items": [
+                {
+                    "id": str(s["id"]),
+                    "cookieId": s["visitor_cookie_id"],
+                    "userId": str(s["user_id"]) if s.get("user_id") else None,
+                    "userEmail": s.get("user_email"),
+                    "userName": s.get("user_name"),
+                    "entryPath": s["entry_path"],
+                    "referrerSource": s["referrer_source"],
+                    "referrerRaw": s.get("referrer_raw") or "",
+                    "ipAddress": s.get("ip_address") or "",
+                    "deviceType": s.get("device_type") or "Desktop",
+                    "browser": s.get("browser") or "Unknown",
+                    "os": s.get("os") or "Unknown",
+                    "cookieConsent": s.get("cookie_consent") or "accepted",
+                    "totalDurationSec": int(s.get("total_duration_sec") or 0),
+                    "pageCount": int(s.get("page_count") or 0),
+                    "startedAt": s["started_at"].isoformat() if s.get("started_at") else "",
+                    "lastSeenAt": s["last_seen_at"].isoformat() if s.get("last_seen_at") else "",
+                }
+                for s in sessions
+            ],
+            "total": total,
+            "page": clean_page,
+            "limit": clean_limit,
+            "totalPages": max(1, (total + clean_limit - 1) // clean_limit),
+        }
+
     def admin_update_user(self, user_id: str, updates: Dict[str, Any], admin_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self.connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM users WHERE id = %s;", (user_id,))
-            if not cur.fetchone():
+            cur.execute(
+                """
+                SELECT u.id, u.email, u.is_active, r.name AS role_name
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.role_id
+                WHERE u.id = %s;
+                """,
+                (user_id,),
+            )
+            target = cur.fetchone()
+            if not target:
                 return None
+
+            target_email = (target["email"] or "").strip().lower()
+            is_owner_target = target_email == OWNER_EMAIL
+            is_self_target = admin_id is not None and str(admin_id) == str(target["id"])
+
+            if is_owner_target:
+                if "role" in updates and str(updates["role"]).upper() != "SUPER_ADMIN":
+                    raise PermissionError("Primary platform owner role cannot be downgraded.")
+                if "isActive" in updates and not bool(updates["isActive"]):
+                    raise PermissionError("Primary platform owner account cannot be deactivated.")
+
+            if is_self_target:
+                if "role" in updates and str(updates["role"]).upper() not in ("SUPER_ADMIN", "OPERATIONS_ADMIN", "ADMIN"):
+                    raise PermissionError("Cannot downgrade your own active administrator role.")
+                if "isActive" in updates and not bool(updates["isActive"]):
+                    raise PermissionError("Cannot deactivate your own active administrator account.")
+
             clauses, params = [], []
+            revoke_sessions = False
             if "fullName" in updates or "name" in updates:
                 clauses.append("full_name = %s")
                 params.append((updates.get("fullName") or updates.get("name"))[:150])
             if "isActive" in updates:
                 clauses.append("is_active = %s")
                 params.append(bool(updates["isActive"]))
+                if not bool(updates["isActive"]):
+                    revoke_sessions = True
             if "role" in updates:
                 cur.execute("SELECT id FROM roles WHERE name = %s;", (updates["role"],))
                 rrow = cur.fetchone()
                 if rrow:
                     clauses.append("role_id = %s")
                     params.append(rrow["id"])
+                    if str(updates["role"]).upper() != str(target.get("role_name") or "").upper():
+                        revoke_sessions = True
             if "planTier" in updates:
                 clauses.append("plan_tier = %s")
                 params.append(str(updates["planTier"])[:30])
@@ -1547,23 +2029,33 @@ class NeonDatabase:
             if "newPassword" in updates and updates["newPassword"]:
                 clauses.append("password_hash = %s")
                 params.append(hash_password(str(updates["newPassword"])))
-            if isinstance(updates.get("permissions"), dict):
+                revoke_sessions = True
+            if "permissions" in updates:
+                norm_perms = normalize_permissions(updates["permissions"])
+                if is_owner_target:
+                    norm_perms["canAccessAdmin"] = True
                 clauses.append("permissions_json = %s::jsonb")
-                params.append(json.dumps(updates["permissions"]))
+                params.append(json.dumps(norm_perms))
             if isinstance(updates.get("settings"), dict):
                 clauses.append("user_settings_json = COALESCE(user_settings_json, '{}'::jsonb) || %s::jsonb")
                 params.append(json.dumps(updates["settings"]))
 
+            if revoke_sessions:
+                clauses.append("token_version = COALESCE(token_version, 1) + 1")
+
             if clauses:
                 params.append(user_id)
-                cur.execute(f"UPDATE users SET {', '.join(clauses)}, updated_at = NOW() WHERE id = %s;", params)
+                cur.execute(
+                    f"UPDATE users SET {', '.join(clauses)}, updated_at = NOW() WHERE id = %s;",
+                    params,
+                )
                 conn.commit()
                 self.write_audit_log(admin_id, "ADMIN_UPDATE_USER", "users", user_id, {k: v for k, v in updates.items() if k != "newPassword"})
         return self.get_user_by_id(user_id)
 
     def admin_delete_user(self, user_id: str, admin_id: Optional[str] = None) -> bool:
         with self.connect() as conn, conn.cursor() as cur:
-            cur.execute("DELETE FROM users WHERE id = %s AND email <> 'admin@agripulse.ai';", (user_id,))
+            cur.execute("DELETE FROM users WHERE id = %s AND LOWER(email) <> %s;", (user_id, OWNER_EMAIL))
             deleted = cur.rowcount > 0
             conn.commit()
         if deleted:
@@ -1731,6 +2223,503 @@ class NeonDatabase:
                 conn.commit()
         except Exception as e:
             logger.debug(f"Audit log skipped: {e}")
+
+    # ------------------------------------------------------------------
+    # System Alerts, Breach Reports, Background Jobs, WhatsApp & DSAR
+    # ------------------------------------------------------------------
+    def record_system_alert(
+        self,
+        source: str,
+        severity: str,
+        title: str,
+        summary_ar: str,
+        details: Optional[Dict[str, Any]] = None,
+        dedupe_key: Optional[str] = None,
+        dedupe_window_seconds: int = 1800,
+    ) -> Dict[str, Any]:
+        with self.connect() as conn, conn.cursor() as cur:
+            if dedupe_key:
+                cur.execute(
+                    """
+                    SELECT id FROM system_alerts
+                    WHERE dedupe_key = %s
+                      AND is_resolved = FALSE
+                      AND created_at > NOW() - (%s * INTERVAL '1 second')
+                    ORDER BY created_at DESC LIMIT 1;
+                    """,
+                    (dedupe_key[:160], int(max(60, dedupe_window_seconds))),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    return {"inserted": False, "id": str(existing["id"])}
+
+            aid = str(uuid4())
+            cur.execute(
+                """
+                INSERT INTO system_alerts (id, source, severity, title, summary_ar, details_json, dedupe_key)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s);
+                """,
+                (
+                    aid,
+                    source[:80],
+                    severity[:20],
+                    title[:255],
+                    summary_ar,
+                    json.dumps(details or {}, default=str),
+                    (dedupe_key or "")[:160] or None,
+                ),
+            )
+            conn.commit()
+        return {"inserted": True, "id": aid}
+
+    def list_system_alerts(self, limit: int = 50, unresolved_only: bool = False) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            if unresolved_only:
+                cur.execute(
+                    "SELECT * FROM system_alerts WHERE is_resolved = FALSE ORDER BY created_at DESC LIMIT %s;",
+                    (min(200, int(limit)),),
+                )
+            else:
+                cur.execute(
+                    "SELECT * FROM system_alerts ORDER BY is_resolved ASC, created_at DESC LIMIT %s;",
+                    (min(200, int(limit)),),
+                )
+            rows = cur.fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "source": r["source"],
+                "severity": r["severity"],
+                "title": r["title"],
+                "summaryAr": r.get("summary_ar") or "",
+                "details": r.get("details_json") or {},
+                "dedupeKey": r.get("dedupe_key") or "",
+                "isResolved": bool(r.get("is_resolved", False)),
+                "resolvedAt": r["resolved_at"].isoformat() if r.get("resolved_at") else None,
+                "createdAt": r["created_at"].isoformat() if r.get("created_at") else "",
+            }
+            for r in rows
+        ]
+
+    def resolve_system_alert(self, alert_id: str, admin_id: Optional[str] = None) -> bool:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE system_alerts
+                SET is_resolved = TRUE, resolved_by = %s, resolved_at = NOW(), updated_at = NOW()
+                WHERE id::text = %s;
+                """,
+                (admin_id, str(alert_id)),
+            )
+            updated = cur.rowcount > 0
+            conn.commit()
+        if updated:
+            self.write_audit_log(admin_id, "RESOLVE_SYSTEM_ALERT", "system_alerts", alert_id, {})
+        return updated
+
+    def create_breach_report(
+        self,
+        reporter_email: str,
+        description: str,
+        reporter_name: str = "",
+        category: str = "suspected_leak",
+        affected_scope: str = "",
+        reporter_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        rid = str(uuid4())
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO data_breach_reports (
+                    id, reporter_user_id, reporter_email, reporter_name, category, description, affected_scope
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, status, sla_deadline_at, created_at;
+                """,
+                (
+                    rid,
+                    reporter_user_id,
+                    reporter_email[:255],
+                    reporter_name[:150],
+                    category[:80],
+                    description[:4000],
+                    affected_scope[:500],
+                ),
+            )
+            r = cur.fetchone()
+            conn.commit()
+        return {
+            "id": str(r["id"]),
+            "status": r["status"],
+            "slaDeadlineAt": r["sla_deadline_at"].isoformat() if r.get("sla_deadline_at") else "",
+            "createdAt": r["created_at"].isoformat() if r.get("created_at") else "",
+        }
+
+    def list_breach_reports(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM data_breach_reports ORDER BY created_at DESC LIMIT %s;",
+                (min(200, int(limit)),),
+            )
+            rows = cur.fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "reporterEmail": r["reporter_email"],
+                "reporterName": r.get("reporter_name") or "",
+                "category": r["category"],
+                "description": r["description"],
+                "affectedScope": r.get("affected_scope") or "",
+                "status": r["status"],
+                "slaDeadlineAt": r["sla_deadline_at"].isoformat() if r.get("sla_deadline_at") else "",
+                "adminNotes": r.get("admin_notes") or "",
+                "createdAt": r["created_at"].isoformat() if r.get("created_at") else "",
+            }
+            for r in rows
+        ]
+
+    def update_breach_report_status(
+        self,
+        report_id: str,
+        status_val: str,
+        admin_notes: str = "",
+        admin_id: Optional[str] = None,
+    ) -> bool:
+        clean_status = status_val.strip().upper()
+        if clean_status not in ("OPEN", "INVESTIGATING", "CONTAINED", "RESOLVED", "FALSE_ALARM"):
+            raise ValueError("Unsupported breach status.")
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE data_breach_reports
+                SET status = %s, admin_notes = %s, handled_by = %s, updated_at = NOW()
+                WHERE id::text = %s;
+                """,
+                (clean_status, admin_notes[:2000], admin_id, str(report_id)),
+            )
+            updated = cur.rowcount > 0
+            conn.commit()
+        if updated:
+            self.write_audit_log(admin_id, "UPDATE_BREACH_REPORT", "data_breach_reports", report_id, {"status": clean_status})
+        return updated
+
+    def enqueue_background_job(
+        self,
+        job_type: str,
+        payload: Dict[str, Any],
+        dedupe_key: Optional[str] = None,
+    ) -> str:
+        jid = str(uuid4())
+        with self.connect() as conn, conn.cursor() as cur:
+            if dedupe_key:
+                cur.execute(
+                    """
+                    SELECT id FROM background_jobs
+                    WHERE dedupe_key = %s AND status IN ('pending', 'retry')
+                    LIMIT 1;
+                    """,
+                    (dedupe_key[:160],),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    return str(existing["id"])
+            cur.execute(
+                """
+                INSERT INTO background_jobs (id, job_type, payload_json, dedupe_key)
+                VALUES (%s, %s, %s::jsonb, %s);
+                """,
+                (jid, job_type[:60], json.dumps(payload or {}, default=str), (dedupe_key or "")[:160] or None),
+            )
+            conn.commit()
+        return jid
+
+    def process_background_jobs(self, whatsapp_sender: Any, limit: int = 20) -> Dict[str, int]:
+        """Drains pending jobs while skipping stale (>2h) and already-sent duplicate WhatsApp notifications."""
+        summary = {"processed": 0, "skippedStale": 0, "skippedDuplicate": 0, "failed": 0}
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM background_jobs
+                WHERE status IN ('pending', 'retry')
+                ORDER BY created_at ASC
+                LIMIT %s;
+                """,
+                (min(50, int(limit)),),
+            )
+            jobs = cur.fetchall()
+
+            for job in jobs:
+                jid = job["id"]
+                created_at = job["created_at"]
+                age_sec = (datetime.now(timezone.utc) - created_at).total_seconds() if created_at else 0
+                dkey = job.get("dedupe_key")
+
+                if job["job_type"] == "whatsapp_alert":
+                    if age_sec > 7200:
+                        cur.execute(
+                            "UPDATE background_jobs SET status = 'skipped', last_error = 'stale_whatsapp_skipped', processed_at = NOW() WHERE id = %s;",
+                            (jid,),
+                        )
+                        summary["skippedStale"] += 1
+                        continue
+                    if dkey and self.was_whatsapp_recently_sent(dkey, hours=6):
+                        cur.execute(
+                            "UPDATE background_jobs SET status = 'skipped', last_error = 'already_sent_dedupe', processed_at = NOW() WHERE id = %s;",
+                            (jid,),
+                        )
+                        summary["skippedDuplicate"] += 1
+                        continue
+
+                    payload = job.get("payload_json") or {}
+                    res = whatsapp_sender(payload.get("to", ""), payload.get("text", ""))
+                    if res.get("sent"):
+                        cur.execute(
+                            "UPDATE background_jobs SET status = 'completed', attempts = attempts + 1, processed_at = NOW() WHERE id = %s;",
+                            (jid,),
+                        )
+                        self.log_whatsapp_notification(
+                            payload.get("to", ""),
+                            payload.get("category", "queued"),
+                            str(payload.get("text", ""))[:300],
+                            dkey or "",
+                            "sent",
+                            "",
+                        )
+                        summary["processed"] += 1
+                    else:
+                        attempts = int(job.get("attempts") or 0) + 1
+                        next_status = "failed" if attempts >= 3 else "retry"
+                        cur.execute(
+                            "UPDATE background_jobs SET status = %s, attempts = %s, last_error = %s WHERE id = %s;",
+                            (next_status, attempts, str(res.get("reason") or "send_failed")[:250], jid),
+                        )
+                        summary["failed"] += 1
+                else:
+                    cur.execute(
+                        "UPDATE background_jobs SET status = 'completed', attempts = attempts + 1, processed_at = NOW() WHERE id = %s;",
+                        (jid,),
+                    )
+                    summary["processed"] += 1
+            conn.commit()
+        return summary
+
+    def was_whatsapp_recently_sent(self, dedupe_key: str, hours: int = 6) -> bool:
+        if not dedupe_key:
+            return False
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1 FROM whatsapp_notifications
+                WHERE dedupe_key = %s
+                  AND status = 'sent'
+                  AND created_at > NOW() - (%s * INTERVAL '1 hour')
+                LIMIT 1;
+                """,
+                (dedupe_key[:160], int(max(1, hours))),
+            )
+            return cur.fetchone() is not None
+
+    def log_whatsapp_notification(
+        self,
+        recipient: str,
+        category: str,
+        message_preview: str,
+        dedupe_key: str,
+        status: str,
+        error_message: str = "",
+    ) -> None:
+        try:
+            with self.connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO whatsapp_notifications (recipient, category, message_preview, dedupe_key, status, error_message)
+                    VALUES (%s, %s, %s, %s, %s, %s);
+                    """,
+                    (
+                        str(recipient)[:64],
+                        str(category)[:80],
+                        str(message_preview)[:400],
+                        str(dedupe_key or "")[:160] or None,
+                        str(status)[:30],
+                        str(error_message or "")[:250],
+                    ),
+                )
+                conn.commit()
+        except Exception as e:
+            logger.debug(f"WhatsApp log insert failed: {e}")
+
+    def list_whatsapp_notifications(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM whatsapp_notifications ORDER BY created_at DESC LIMIT %s;", (min(200, int(limit)),))
+            rows = cur.fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "recipient": r["recipient"],
+                "category": r["category"],
+                "messagePreview": r.get("message_preview") or "",
+                "status": r["status"],
+                "errorMessage": r.get("error_message") or "",
+                "createdAt": r["created_at"].isoformat() if r.get("created_at") else "",
+            }
+            for r in rows
+        ]
+
+    def get_watchdog_snapshot(self) -> Dict[str, Any]:
+        """Returns compact sanitized diagnostic metrics for CRON_SECRET watchdog probes."""
+        t0 = time.monotonic()
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1;")
+            db_latency_ms = round((time.monotonic() - t0) * 1000, 1)
+
+            cur.execute(
+                """
+                SELECT id, source, severity, title, summary_ar, created_at
+                FROM system_alerts
+                WHERE is_resolved = FALSE
+                ORDER BY created_at DESC
+                LIMIT 25;
+                """
+            )
+            open_alerts = [
+                {
+                    "id": str(r["id"]),
+                    "source": r["source"],
+                    "severity": r["severity"],
+                    "title": r["title"],
+                    "summaryAr": r.get("summary_ar") or "",
+                    "createdAt": r["created_at"].isoformat() if r.get("created_at") else "",
+                }
+                for r in cur.fetchall()
+            ]
+
+            cur.execute(
+                """
+                SELECT status, COUNT(*) AS cnt
+                FROM background_jobs
+                WHERE status IN ('pending', 'retry', 'failed')
+                GROUP BY status;
+                """
+            )
+            bg_counts = {r["status"]: int(r["cnt"]) for r in cur.fetchall()}
+
+            cur.execute("SELECT COUNT(*) AS cnt FROM security_rate_limits WHERE blocked_until > NOW();")
+            active_blocks = int((cur.fetchone() or {}).get("cnt") or 0)
+
+            cur.execute("SELECT COUNT(*) AS cnt FROM data_breach_reports WHERE status IN ('OPEN', 'INVESTIGATING');")
+            open_breaches = int((cur.fetchone() or {}).get("cnt") or 0)
+
+            cur.execute(
+                """
+                SELECT COUNT(*) AS rigs,
+                       COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '15 minutes') AS active_recent,
+                       MAX(last_seen_at) AS latest_packet_at
+                FROM esp32_devices;
+                """
+            )
+            esp = cur.fetchone() or {}
+
+            cur.execute(
+                """
+                SELECT COUNT(*) AS pumps_total,
+                       COUNT(*) FILTER (WHERE current_status = 'CRITICAL') AS pumps_critical
+                FROM pumps;
+                """
+            )
+            pumps = cur.fetchone() or {}
+
+        return {
+            "ok": True,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "dbLatencyMs": db_latency_ms,
+            "openAlerts": open_alerts,
+            "backgroundJobs": {
+                "pending": bg_counts.get("pending", 0),
+                "retry": bg_counts.get("retry", 0),
+                "failed": bg_counts.get("failed", 0),
+            },
+            "hardware": {
+                "esp32Rigs": int(esp.get("rigs") or 0),
+                "esp32Active15m": int(esp.get("active_recent") or 0),
+                "latestPacketAt": esp["latest_packet_at"].isoformat() if esp.get("latest_packet_at") else None,
+                "pumpsTotal": int(pumps.get("pumps_total") or 0),
+                "pumpsCritical": int(pumps.get("pumps_critical") or 0),
+            },
+            "security": {
+                "activeRateLimitBlocks": active_blocks,
+                "openBreachReportsCount": open_breaches,
+            },
+        }
+
+    def export_user_dsar_data(self, user_id: str) -> Optional[Dict[str, Any]]:
+        """Exports the user's personal profile, consent records, sessions, and audit history."""
+        user = self.get_user_by_id(user_id)
+        if not user:
+            return None
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, entry_path, referrer_source, device_type, started_at, last_seen_at FROM visitor_sessions WHERE user_id::text = %s ORDER BY started_at DESC LIMIT 100;",
+                (str(user_id),),
+            )
+            sessions = cur.fetchall()
+            cur.execute(
+                "SELECT action, entity_type, entity_id, created_at FROM audit_logs WHERE user_id::text = %s ORDER BY created_at DESC LIMIT 100;",
+                (str(user_id),),
+            )
+            audits = cur.fetchall()
+            cur.execute(
+                "SELECT id, plan_tier, amount_usd, currency, status, created_at FROM billing_transactions WHERE user_id::text = %s ORDER BY created_at DESC LIMIT 50;",
+                (str(user_id),),
+            )
+            billing = cur.fetchall()
+        return {
+            "exportedAt": datetime.now(timezone.utc).isoformat(),
+            "profile": user,
+            "visitorSessions": [dict(s) for s in sessions],
+            "auditLogs": [dict(a) for a in audits],
+            "billingHistory": [dict(b) for b in billing],
+        }
+
+    def delete_or_anonymize_user_dsar(self, user_id: str) -> Dict[str, Any]:
+        """Handles DSAR deletion while preserving financial accounting logs and protecting owner."""
+        user = self.get_user_by_id(user_id)
+        if not user:
+            raise ValueError("Account not found.")
+        if user.get("isOwner") or user["email"].strip().lower() == OWNER_EMAIL:
+            raise PermissionError("Primary owner account cannot be deleted via self-service DSAR.")
+        with self.connect() as conn, conn.cursor() as cur:
+            # Remove linked visitor sessions PII cleanly while retaining anonymized billing rows if required
+            cur.execute("UPDATE visitor_sessions SET user_id = NULL, ip_address = NULL WHERE user_id::text = %s;", (str(user_id),))
+            cur.execute("SELECT COUNT(*) AS cnt FROM billing_transactions WHERE user_id::text = %s;", (str(user_id),))
+            has_billing = int((cur.fetchone() or {}).get("cnt") or 0) > 0
+            if has_billing:
+                anon_email = f"deleted-{secrets.token_hex(6)}@anonymized.local"
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET email = %s,
+                        full_name = 'Deleted Account',
+                        password_hash = %s,
+                        google_sub = NULL,
+                        avatar_url = NULL,
+                        two_factor_enabled = FALSE,
+                        two_factor_secret = NULL,
+                        is_active = FALSE,
+                        token_version = COALESCE(token_version, 1) + 1,
+                        consent_analytics = FALSE,
+                        consent_marketing = FALSE,
+                        consent_ai_training = FALSE,
+                        updated_at = NOW()
+                    WHERE id::text = %s;
+                    """,
+                    (anon_email, hash_password(secrets.token_urlsafe(32)), str(user_id)),
+                )
+                cur.execute("UPDATE user_profiles SET phone_number = NULL, bio = NULL WHERE user_id::text = %s;", (str(user_id),))
+                mode = "anonymized_for_accounting"
+            else:
+                cur.execute("DELETE FROM users WHERE id::text = %s;", (str(user_id),))
+                mode = "deleted"
+            conn.commit()
+        return {"deleted": True, "mode": mode}
 
 
 db = NeonDatabase()

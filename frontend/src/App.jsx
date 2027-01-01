@@ -6,7 +6,7 @@ import ManagerLayout from './components/ManagerLayout';
 import VisitorTracker from './components/VisitorTracker';
 import { SiteConfigProvider } from './context/SiteConfigContext';
 import LoginScreen from './pages/LoginScreen';
-import AgriPulseBrandMark from './components/AgriPulseBrandMark';
+import PageShellSkeleton from './components/Skeletons';
 
 const HomePage = lazy(() => import('./pages/HomePage'));
 const LiveOperationsPage = lazy(() => import('./pages/LiveOperationsPage'));
@@ -18,32 +18,19 @@ const MaintenancePage = lazy(() => import('./pages/MaintenancePage'));
 const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const AdminDashboardPage = lazy(() => import('./pages/AdminDashboardPage'));
+const PrivacyTermsPage = lazy(() => import('./pages/PrivacyTermsPage'));
 
 const DocumentsLibrary = lazy(() => import('./pages/DocumentsLibrary'));
-const DocsPage = lazy(() => import('./pages/DocsPage'));
-const DocsViewer = lazy(() => import('./pages/DocsViewer'));
-
-const LoadingFallback = () => (
-    <div className="min-h-screen flex items-center justify-center bg-[#F6F5EF] text-[#173F35]">
-        <div className="text-center flex flex-col items-center">
-            <div className="relative mb-4 animate-pulse">
-                <AgriPulseBrandMark size={56} showText={false} />
-            </div>
-            <div className="text-sm font-extrabold tracking-tight text-[#173F35]">AgriPulse</div>
-            <div className="text-[0.68rem] tracking-widest uppercase font-mono text-[#858A80] mt-1">
-                Synchronizing Live Telemetry...
-            </div>
-        </div>
-    </div>
-);
 
 function App() {
     return (
         <SiteConfigProvider>
             <VisitorTracker />
-            <Suspense fallback={<LoadingFallback />}>
+            <Suspense fallback={<PageShellSkeleton />}>
                 <Routes>
                     <Route path="/login" element={<LoginScreen />} />
+                    <Route path="/privacy" element={<PrivacyTermsPage mode="privacy" />} />
+                    <Route path="/terms" element={<PrivacyTermsPage mode="terms" />} />
 
                     <Route element={<ProtectedRoute />}>
                         <Route element={<ManagerLayout />}>
@@ -74,8 +61,8 @@ function App() {
                             <Route path="/settings" element={<SettingsPage />} />
 
                             <Route path="/documents" element={<DocumentsLibrary />} />
-                            <Route path="/docs" element={<DocsPage />} />
-                            <Route path="/docs/:slug" element={<DocsViewer />} />
+                            <Route path="/docs" element={<Navigate to="/documents" replace />} />
+                            <Route path="/docs/*" element={<Navigate to="/documents" replace />} />
 
                             {/* Strict Admin-Only Route */}
                             <Route element={<AdminRoute />}>

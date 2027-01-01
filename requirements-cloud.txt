@@ -17,9 +17,10 @@ joblib>=1.4.0
 onnxruntime>=1.20.0
 pillow>=10.4.0
 
-# Neon PostgreSQL
+# Neon PostgreSQL & Auth
 psycopg[binary]>=3.2.0
 sqlalchemy>=2.0.0
+google-auth>=2.35.0
 
 # Engineering RAG (Native ChromaDB ONNX + Groq + Gemini REST)
 chromadb>=0.5.0

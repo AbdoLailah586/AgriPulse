@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { pumpService, dashboardService } from '../services/api';
 import { useLiveTelemetry } from '../hooks/useLiveTelemetry';
+import { TableSkeleton } from '../components/Skeletons';
 
 const LiveOperationsPage = () => {
     const navigate = useNavigate();
@@ -167,6 +168,9 @@ const LiveOperationsPage = () => {
             )}
 
             <div className="bg-white border border-[#E6E5DC] rounded-lg shadow-sm overflow-hidden">
+                {loading && filteredPumps.length === 0 ? (
+                    <TableSkeleton rows={5} />
+                ) : (
                 <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-xs">
                         <thead>
@@ -229,6 +233,7 @@ const LiveOperationsPage = () => {
                         </tbody>
                     </table>
                 </div>
+                )}
             </div>
 
             {selectedPump && (
