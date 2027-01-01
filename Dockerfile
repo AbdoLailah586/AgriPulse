@@ -15,9 +15,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements-cloud.txt .
 RUN pip install --no-cache-dir -r requirements-cloud.txt
 
-# Pre-warm ChromaDB lightweight ONNX embedding model (~79 MB) at image build time
-RUN python -c "import chromadb.utils.embedding_functions as ef; ef.DefaultEmbeddingFunction()(['agripulse warmup'])"
-
 COPY backend/ ./backend/
 COPY ml/models/strict/ ./ml/models/strict/
 COPY ml/src/ ./ml/src/
@@ -29,6 +26,17 @@ COPY cv/correlator.py ./cv/correlator.py
 COPY cv/models/ ./cv/models/
 COPY docs/tsnem/ ./docs/tsnem/
 COPY docs/SYSTEM_AUDIT_AND_RECONCILIATION.md ./docs/SYSTEM_AUDIT_AND_RECONCILIATION.md
+
+# Run container as dedicated non-root user with writable app and ChromaDB cache directories
+RUN groupadd --system agripulse \
+    && useradd --system --gid agripulse --create-home --home-dir /home/agripulse agripulse \
+    && chown -R agripulse:agripulse /app /home/agripulse
+
+USER agripulse
+ENV HOME=/home/agripulse
+
+# Pre-warm ChromaDB lightweight ONNX embedding model (~79 MB) as non-root user
+RUN python -c "import chromadb.utils.embedding_functions as ef; ef.DefaultEmbeddingFunction()(['agripulse warmup'])"
 
 EXPOSE 8000
 
