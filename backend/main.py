@@ -795,7 +795,7 @@ def health_check():
     return {
         "status": "HEALTHY" if engine_registry.loaded_model is not None else "DEGRADED",
         "service": "AgriPulse Unified Ingress & API Gateway",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "model_loaded": engine_registry.loaded_model is not None,
         "rag_available": True,
