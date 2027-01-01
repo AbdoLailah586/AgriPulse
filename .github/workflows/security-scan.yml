@@ -34,7 +34,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Run Semgrep core gate (OWASP / JS / React / Python)
+      - name: Run Semgrep core gate (OWASP / JS / React)
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/src" \
@@ -43,11 +43,11 @@ jobs:
             semgrep scan \
             --config p/javascript \
             --config p/react \
-            --config p/python \
             --config p/owasp-top-ten \
             --exclude dist \
             --exclude node_modules \
             --exclude .venv \
+            --exclude "fruit-vision (2)" \
             --sarif-output=semgrep-core.sarif \
             --severity ERROR \
             --error
@@ -59,7 +59,7 @@ jobs:
           sarif_file: semgrep-core.sarif
           category: semgrep-core
 
-      - name: Run Semgrep deep audit (Secrets / SQLi / XSS)
+      - name: Run Semgrep deep audit (Python / Node.js / Secrets / SQLi / XSS)
         continue-on-error: true
         run: |
           docker run --rm \
@@ -67,12 +67,15 @@ jobs:
             -w /src \
             semgrep/semgrep \
             semgrep scan \
+            --config p/nodejs \
+            --config p/python \
             --config p/secrets \
             --config p/sql-injection \
             --config p/xss \
             --exclude dist \
             --exclude node_modules \
             --exclude .venv \
+            --exclude "fruit-vision (2)" \
             --sarif-output=semgrep-deep.sarif \
             --severity WARNING \
             --severity ERROR

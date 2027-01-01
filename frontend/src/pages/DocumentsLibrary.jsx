@@ -109,7 +109,9 @@ const DocumentsLibrary = () => {
     };
 
     const handleDownload = (document) => {
-        window.open(document.s3Path, '_blank');
+        if (document?.s3Path && /^https?:\/\//i.test(document.s3Path)) {
+            window.open(document.s3Path, '_blank', 'noopener,noreferrer');
+        }
     };
 
 

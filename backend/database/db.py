@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import psycopg
 from dotenv import load_dotenv
+from psycopg import sql
 from psycopg.rows import dict_row
 
 from backend.security import (
@@ -279,7 +280,7 @@ class NeonDatabase:
                     "field_crop_scans",
                     "visitor_sessions",
                 ]:
-                    cur.execute(f"SELECT COUNT(*) AS cnt FROM {tbl};")
+                    cur.execute(sql.SQL("SELECT COUNT(*) AS cnt FROM {};").format(sql.Identifier(tbl)))
                     counts[tbl] = cur.fetchone()["cnt"]
             conn.commit()
         return counts
@@ -1288,11 +1289,14 @@ class NeonDatabase:
         params = []
         for k, v in updates.items():
             if k in col_map and v is not None:
-                set_clauses.append(f"{col_map[k]} = %s")
+                set_clauses.append(sql.SQL("{} = %s").format(sql.Identifier(col_map[k])))
                 params.append(v)
         if set_clauses:
             with self.connect() as conn, conn.cursor() as cur:
-                cur.execute(f"UPDATE system_thresholds SET {', '.join(set_clauses)}, updated_at = NOW() WHERE id = 1;", params)
+                query = sql.SQL("UPDATE system_thresholds SET {}, updated_at = NOW() WHERE id = 1;").format(
+                    sql.SQL(", ").join(set_clauses)
+                )
+                cur.execute(query, params)
                 conn.commit()
         return self.get_settings()
 
@@ -1604,17 +1608,17 @@ class NeonDatabase:
         clauses, params = [], []
         for k, v in updates.items():
             if k in col_map and v is not None:
-                clauses.append(f"{col_map[k]} = %s")
+                clauses.append(sql.SQL("{} = %s").format(sql.Identifier(col_map[k])))
                 params.append(v)
             elif k == "customConfig" and isinstance(v, dict):
-                clauses.append("custom_config_json = %s::jsonb")
+                clauses.append(sql.SQL("custom_config_json = %s::jsonb"))
                 params.append(json.dumps(v))
         if clauses:
             with self.connect() as conn, conn.cursor() as cur:
-                cur.execute(
-                    f"UPDATE site_customizations SET {', '.join(clauses)}, updated_at = NOW() WHERE id = 1;",
-                    params,
+                query = sql.SQL("UPDATE site_customizations SET {}, updated_at = NOW() WHERE id = 1;").format(
+                    sql.SQL(", ").join(clauses)
                 )
+                cur.execute(query, params)
                 conn.commit()
             self.write_audit_log(admin_id, "UPDATE_CUSTOMIZATIONS", "site_customizations", "1", updates)
         return self.get_site_customizations()
@@ -1641,17 +1645,20 @@ class NeonDatabase:
         with self.connect() as conn, conn.cursor() as cur:
             clauses, params = [], []
             if "isVisible" in updates:
-                clauses.append("is_visible = %s")
+                clauses.append(sql.SQL("is_visible = %s"))
                 params.append(bool(updates["isVisible"]))
             if "titleEn" in updates:
-                clauses.append("title_en = %s")
+                clauses.append(sql.SQL("title_en = %s"))
                 params.append(str(updates["titleEn"])[:100])
             if "titleAr" in updates:
-                clauses.append("title_ar = %s")
+                clauses.append(sql.SQL("title_ar = %s"))
                 params.append(str(updates["titleAr"])[:100])
             if clauses:
                 params.append(item_id)
-                cur.execute(f"UPDATE ui_navigation_items SET {', '.join(clauses)}, updated_at = NOW() WHERE id = %s;", params)
+                query = sql.SQL("UPDATE ui_navigation_items SET {}, updated_at = NOW() WHERE id = %s;").format(
+                    sql.SQL(", ").join(clauses)
+                )
+                cur.execute(query, params)
                 conn.commit()
                 self.write_audit_log(admin_id, "UPDATE_NAV_ITEM", "ui_navigation_items", item_id, updates)
         return self.get_ui_nav_items()
@@ -1999,10 +2006,10 @@ class NeonDatabase:
             clauses, params = [], []
             revoke_sessions = False
             if "fullName" in updates or "name" in updates:
-                clauses.append("full_name = %s")
+                clauses.append(sql.SQL("full_name = %s"))
                 params.append((updates.get("fullName") or updates.get("name"))[:150])
             if "isActive" in updates:
-                clauses.append("is_active = %s")
+                clauses.append(sql.SQL("is_active = %s"))
                 params.append(bool(updates["isActive"]))
                 if not bool(updates["isActive"]):
                     revoke_sessions = True
@@ -2010,45 +2017,45 @@ class NeonDatabase:
                 cur.execute("SELECT id FROM roles WHERE name = %s;", (updates["role"],))
                 rrow = cur.fetchone()
                 if rrow:
-                    clauses.append("role_id = %s")
+                    clauses.append(sql.SQL("role_id = %s"))
                     params.append(rrow["id"])
                     if str(updates["role"]).upper() != str(target.get("role_name") or "").upper():
                         revoke_sessions = True
             if "planTier" in updates:
-                clauses.append("plan_tier = %s")
+                clauses.append(sql.SQL("plan_tier = %s"))
                 params.append(str(updates["planTier"])[:30])
             if "billingStatus" in updates:
-                clauses.append("billing_status = %s")
+                clauses.append(sql.SQL("billing_status = %s"))
                 params.append(str(updates["billingStatus"])[:30])
             if "monthlyPriceUsd" in updates:
-                clauses.append("monthly_price_usd = %s")
+                clauses.append(sql.SQL("monthly_price_usd = %s"))
                 params.append(float(updates["monthlyPriceUsd"]))
             if "notes" in updates:
-                clauses.append("notes = %s")
+                clauses.append(sql.SQL("notes = %s"))
                 params.append(updates["notes"])
             if "newPassword" in updates and updates["newPassword"]:
-                clauses.append("password_hash = %s")
+                clauses.append(sql.SQL("password_hash = %s"))
                 params.append(hash_password(str(updates["newPassword"])))
                 revoke_sessions = True
             if "permissions" in updates:
                 norm_perms = normalize_permissions(updates["permissions"])
                 if is_owner_target:
                     norm_perms["canAccessAdmin"] = True
-                clauses.append("permissions_json = %s::jsonb")
+                clauses.append(sql.SQL("permissions_json = %s::jsonb"))
                 params.append(json.dumps(norm_perms))
             if isinstance(updates.get("settings"), dict):
-                clauses.append("user_settings_json = COALESCE(user_settings_json, '{}'::jsonb) || %s::jsonb")
+                clauses.append(sql.SQL("user_settings_json = COALESCE(user_settings_json, '{}'::jsonb) || %s::jsonb"))
                 params.append(json.dumps(updates["settings"]))
 
             if revoke_sessions:
-                clauses.append("token_version = COALESCE(token_version, 1) + 1")
+                clauses.append(sql.SQL("token_version = COALESCE(token_version, 1) + 1"))
 
             if clauses:
                 params.append(user_id)
-                cur.execute(
-                    f"UPDATE users SET {', '.join(clauses)}, updated_at = NOW() WHERE id = %s;",
-                    params,
+                query = sql.SQL("UPDATE users SET {}, updated_at = NOW() WHERE id = %s;").format(
+                    sql.SQL(", ").join(clauses)
                 )
+                cur.execute(query, params)
                 conn.commit()
                 self.write_audit_log(admin_id, "ADMIN_UPDATE_USER", "users", user_id, {k: v for k, v in updates.items() if k != "newPassword"})
         return self.get_user_by_id(user_id)
@@ -2198,7 +2205,7 @@ class NeonDatabase:
             raise ValueError(f"Unsupported purge scope: {scope}")
         with self.connect() as conn, conn.cursor() as cur:
             for tbl in tables:
-                cur.execute(f"DELETE FROM {tbl};")
+                cur.execute(sql.SQL("DELETE FROM {};").format(sql.Identifier(tbl)))
             conn.commit()
         self.write_audit_log(admin_id, "PURGE_DATA", "database", scope, {"tablesCleared": tables})
         return {"scope": scope, "tablesCleared": tables}

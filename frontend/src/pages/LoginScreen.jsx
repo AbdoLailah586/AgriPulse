@@ -77,7 +77,7 @@ const LoginScreen = () => {
                     client_id: googleClientId,
                     callback: handleGoogleCredentialResponse,
                 });
-                googleBtnRef.current.innerHTML = '';
+                googleBtnRef.current.replaceChildren();
                 window.google.accounts.id.renderButton(googleBtnRef.current, {
                     theme: 'outline',
                     size: 'large',
