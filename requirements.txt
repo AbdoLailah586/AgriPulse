@@ -27,7 +27,7 @@ langchain-community>=0.3
 chromadb>=0.5
 tokenizers>=0.20.0,<1.0.0
 sentence-transformers>=3.0
-pypdf>=4.2
+pypdf>=7.4.2
 
 # Backend & Neon PostgreSQL (WS6)
 fastapi>=0.115
