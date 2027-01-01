@@ -108,10 +108,28 @@ def test_watchdog_status_cron_secret_auth():
             headers={"Authorization": "Bearer wrong-secret"},
         ).status_code == 401
 
-        ok = client.get(
-            "/api/store?cron=watchdog-status",
-            headers={"Authorization": "Bearer test-watchdog-secret-123"},
-        )
+        if db.is_configured:
+            ok = client.get(
+                "/api/store?cron=watchdog-status",
+                headers={"Authorization": "Bearer test-watchdog-secret-123"},
+            )
+        else:
+            mock_snap = {
+                "ok": True,
+                "timestamp": "2027-01-01T00:00:00Z",
+                "dbLatencyMs": 1.2,
+                "openAlerts": [],
+                "backgroundJobs": {"pending": 0, "retry": 0, "failed": 0},
+                "hardware": {"esp32Rigs": 0, "pumpsTotal": 0},
+                "security": {"activeRateLimitBlocks": 0, "openBreachReportsCount": 0},
+            }
+            with patch.object(type(db), "is_configured", property(lambda self: True)), patch.object(
+                db, "get_watchdog_snapshot", return_value=mock_snap
+            ):
+                ok = client.get(
+                    "/api/store?cron=watchdog-status",
+                    headers={"Authorization": "Bearer test-watchdog-secret-123"},
+                )
         assert ok.status_code == 200
         body = ok.json()
         assert body["ok"] is True

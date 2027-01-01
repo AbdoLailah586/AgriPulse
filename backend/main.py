@@ -1897,14 +1897,14 @@ def track_visitor(
     request: Request,
     current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
 ):
-    if not db.is_configured:
-        return {"success": True, "data": {"tracked": False}}
     consent = str(req.cookie_consent or req.cookie_consent_status or "").strip().lower()
     if consent != "accepted":
         # Allow follow-up dwell 'leave' beacons only when attached to an already-consented session
-        if consent or not req.session_id or not db.is_visitor_session_consented(req.session_id):
+        if consent or not req.session_id or not (db.is_configured and db.is_visitor_session_consented(req.session_id)):
             return {"success": True, "data": {"tracked": False, "reason": "consent_required"}}
         consent = "accepted"
+    if not db.is_configured:
+        return {"success": True, "data": {"tracked": False}}
     try:
         payload = req.model_dump()
         evt = str(payload.get("event_type") or "pageview").lower()
